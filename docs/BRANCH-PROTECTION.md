@@ -101,29 +101,84 @@ CODEOWNERS identifies eligible code owners but does not independently enforce ow
 
 AGENTS.md establishes development instructions but is not a technical access-control mechanism.
 
-### Proposed Additional Merge Restriction
+### 5.1 Independent Merge Restriction Ruleset
 
-Where supported and compatible with the repository's authorization model, establish an independent ruleset:
+The secondary branch protection ruleset is:
 
 `Owner-Only-Merge`
 
-| Setting | Proposed configuration |
+| Setting | Required configuration |
 |---|---|
-| Enforcement status | Active after validation |
+| Enforcement status | Active |
 | Target branches | Default branch |
 | Restrict updates | Enabled |
-| Authorized bypass actor | Repository administrator |
-| Bypass mode | For pull requests only |
+| Authorized bypass actor | Individual repository owner |
+| Master template owner | @blacklabssecurity |
+| Bypass mode | Always allow |
+| Additional bypass actors | None |
+| Other branch rules | Disabled within this ruleset |
 
-The primary protection ruleset must remain independent and must not provide a general administrator bypass.
+The Always allow bypass applies exclusively to the secondary Owner-Only-Merge ruleset.
 
-This configuration is a proposed enhancement and must not be represented as operational until tested.
+The primary Protect-Main-Branch ruleset must remain independently active with an empty bypass list.
 
-It requires verification that development agents cannot exercise the administrator's bypass authority.
+The repository owner may be required to explicitly select the GitHub ruleset bypass option when merging a compliant pull request.
 
-If a development agent shares the owner's effective permissions, owner-only separation cannot be guaranteed through this configuration alone.
+This authorization is intended to satisfy the secondary branch update restriction without exempting the owner from the independent primary security requirements.
 
-Any alternative identity or permission configuration must be approved by the repository owner.
+The repository owner must not use the bypass option to circumvent failed or missing mandatory security checks.
+
+Controlled negative testing demonstrated that a failed required baseline validation check prevented merging and made the owner bypass option unavailable through the GitHub pull request interface.
+
+Additional effective-permission testing is required before technical owner-only merge enforcement can be considered fully validated for development integrations.
+
+### 5.2 Independent Security Enforcement
+
+The primary Protect-Main-Branch ruleset must remain independently active.
+
+The primary ruleset must not grant the repository owner or development agents an exemption from its required security controls.
+
+The individual-owner bypass applies only to the Owner-Only-Merge ruleset.
+
+The intended configuration requires the authorized owner to satisfy all applicable primary branch protection requirements before merging changes.
+
+### 5.3 Development Agent Restrictions
+
+AI development agents, automated workflows, Dependabot and other development integrations must not receive independent merge bypass privileges.
+
+Development agents may create authorized development branches and prepare pull requests.
+
+Final merging is reserved for the authorized repository owner.
+
+### 5.4 Identity Separation Limitations
+
+An individual-user bypass does not independently distinguish between a human owner and an integration exercising that owner's effective authorization.
+
+Codex and other development integrations must have their effective permissions independently reviewed and tested.
+
+Technical owner-only merge enforcement must not be declared fully validated until authorized and unauthorized merge behavior has been demonstrated.
+
+Administrative authority to modify repository settings remains a separate security consideration.
+
+### 5.5 Template Deployment
+
+Repositories adopting this baseline must replace the master template owner identity with their own authorized repository owner.
+
+Imported rulesets must be inspected for repository-specific bypass actors before activation.
+
+Where individual-user bypass is unavailable, an appropriate alternative authorization model must be evaluated and documented.
+
+### 5.6 Validation Requirements
+
+The repository owner must verify that:
+
+- Authorized owner merges remain possible.
+- Failed required checks continue to prevent merging.
+- Direct pushes to the protected baseline remain prohibited.
+- Non-authorized development identities cannot independently merge compliant pull requests.
+- Development integrations retain only the permissions necessary for their authorized responsibilities.
+
+Any unavailable or unverified control must be documented as a limitation.
 
 ## 6. Required Status Checks
 
