@@ -1,0 +1,79 @@
+# Secure Development Baseline
+# Maintainer: BlackLabsSecurity
+# Version: 1.0
+# Purpose: Automated repository baseline validation.
+
+name: Baseline Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+# Grant only the permissions necessary to inspect repository contents.
+# All other token permissions are implicitly disabled.
+
+permissions:
+  contents: read
+
+# Cancel superseded validation runs for the same event and reference.
+
+concurrency:
+  group: baseline-validation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline-validation:
+    name: Validate Secure Development Baseline
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 10
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+
+      - name: Verify validation script syntax
+        run: bash -n scripts/validate-baseline.sh
+
+      - name: Validate pull request changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          bash scripts/validate-baseline.sh "$BASE_SHA"
+
+      - name: Validate default branch
+        if: github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            bash scripts/validate-baseline.sh "$BASE_SHA"
+          else
+            bash scripts/validate-baseline.sh
+          fi
+
+      - name: Validate manually selected revision
+        if: github.event_name == 'workflow_dispatch'
+        run: bash scripts/validate-baseline.sh
