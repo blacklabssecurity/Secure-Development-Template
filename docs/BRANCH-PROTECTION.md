@@ -109,14 +109,28 @@ The secondary branch protection ruleset is:
 
 | Setting | Required configuration |
 |---|---|
-| Enforcement status | Active after configuration review |
+| Enforcement status | Active |
 | Target branches | Default branch |
 | Restrict updates | Enabled |
 | Authorized bypass actor | Individual repository owner |
 | Master template owner | @blacklabssecurity |
-| Bypass mode | Allow for pull requests only |
+| Bypass mode | Always allow |
 | Additional bypass actors | None |
 | Other branch rules | Disabled within this ruleset |
+
+The Always allow bypass applies exclusively to the secondary Owner-Only-Merge ruleset.
+
+The primary Protect-Main-Branch ruleset must remain independently active with an empty bypass list.
+
+The repository owner may be required to explicitly select the GitHub ruleset bypass option when merging a compliant pull request.
+
+This authorization is intended to satisfy the secondary branch update restriction without exempting the owner from the independent primary security requirements.
+
+The repository owner must not use the bypass option to circumvent failed or missing mandatory security checks.
+
+Controlled negative testing demonstrated that a failed required baseline validation check prevented merging and made the owner bypass option unavailable through the GitHub pull request interface.
+
+Additional effective-permission testing is required before technical owner-only merge enforcement can be considered fully validated for development integrations.
 
 ### 5.2 Independent Security Enforcement
 
