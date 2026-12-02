@@ -7,24 +7,30 @@ authenticated GitHub login was verified as `blacklabssecurity-dev`
 
 ## Sandbox evidence
 
-- **Owner-linked identity.** GitHub attributed the development PR to the
-  owner, `blacklabssecurity`, who also merged it. This run failed to
-  demonstrate owner isolation. An integration exercising the owner's
-  effective authorization can share the owner's privileges. The PR records
-  no separate connector merge attempt. [Sandbox PR #1](https://github.com/blacklabssecurity/Secure-Development-Sandbox/pull/1)
-- **Separate development identity.** GitHub attributed the development PR
-  to `blacklabssecurity-dev`. It published a documentation branch and
-  opened a PR to `main`. The required baseline check succeeded for the
-  PR head, and GitHub records `blacklabssecurity` as the merger. [Sandbox PR #2](https://github.com/blacklabssecurity/Secure-Development-Sandbox/pull/2) · [Baseline check](https://github.com/blacklabssecurity/Secure-Development-Sandbox/actions/runs/46976542610/job/143805515461)
-- **Developer merge denial.** The sandbox test reported HTTP 405 for the
-  development identity's merge attempt. The PR timeline confirms the
-  later owner merge. The denial response is available here as a reported
-  test outcome.
-- **Direct update denial.** The sandbox test reported HTTP 409 for the
-  development identity's direct update to `main`. The PR evidence
-  does not include the raw response. A read-only GitHub check showed an
-  active branch update restriction and separate pull-request and required
-  status-check rules on sandbox `main`. [Sandbox branch rules](https://github.com/blacklabssecurity/Secure-Development-Sandbox/rules)
+### Reported test activity
+
+- **Sandbox PR #1.** SDB-006D-05 reports that Codex merged the pull
+  request via the owner-linked GitHub connector. The successful merge
+  showed that the owner-linked connection could exercise the owner's
+  merge authority, so the setup failed to isolate that authority.
+- **Sandbox PR #2.** With the separate `blacklabssecurity-dev` identity,
+  the sandbox test reported HTTP 405 for the developer's merge attempt
+  and HTTP 409 for the developer's direct update attempt to `main`.
+  The human owner then manually merged the PR.
+
+### GitHub corroboration
+
+GitHub attributes both merges to `blacklabssecurity`. That attribution
+identifies the GitHub account for each merge. The reported test activity
+identifies who initiated each merge and how. GitHub attributes PR #1 to
+`blacklabssecurity` and PR #2 to `blacklabssecurity-dev` as their
+respective authors. The required baseline check passed for the PR #2 head.
+[Sandbox PR #1](https://github.com/blacklabssecurity/Secure-Development-Sandbox/pull/1) · [Sandbox PR #2](https://github.com/blacklabssecurity/Secure-Development-Sandbox/pull/2) · [Baseline check](https://github.com/blacklabssecurity/Secure-Development-Sandbox/actions/runs/46976542610/job/143805515461)
+
+The PR records do not include the raw HTTP 405 and 409 responses.
+Read-only inspection showed an active update restriction and separate
+pull-request and required status-check rules on sandbox `main`.
+[Sandbox branch rules](https://github.com/blacklabssecurity/Secure-Development-Sandbox/rules)
 
 ## Scope and limitations
 
