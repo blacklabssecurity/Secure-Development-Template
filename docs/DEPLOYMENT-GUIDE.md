@@ -61,10 +61,26 @@ owner to bypass its branch update restriction. Both target the default branch.
 Each apply operation is followed by a read-back. A repeat apply skips settings
 already in the desired state.
 
-The scripts manage default Actions token permissions and Actions PR approvals,
-private vulnerability reporting, and scanning settings whose state the API
-exposes. Repository-wide Actions must already be enabled. The source repository
-settings in the manifest are reference data for the owner.
+Repository-wide Actions must already be enabled. The scripts manage selected
+Actions, full commit SHA pinning, maintainer approval for fork PR workflows
+from all external contributors, and a 90-day maximum for artifact and log
+retention. The selected policy allows GitHub-owned actions and disables
+Marketplace verified creators. For public repositories, the scripts remove
+external allow patterns and retain explicit deny patterns. GitHub's REST API
+supports allowlist patterns only for public repositories.
+
+The scripts preserve local-only policy, an existing block on GitHub-owned
+actions, and shorter retention. Review workflow compatibility before applying,
+especially where workflows use third-party actions or depend on pinned
+GitHub-owned actions. GitHub requires the selected policy before the selected
+allowlist can be read and updated. Starting from the all-actions policy may
+therefore require two writes. If the second read or write fails, inspect the
+result as the owner before retrying.
+
+The scripts also manage default Actions token permissions, Actions PR
+approvals, private vulnerability reporting, and scanning settings whose state
+the API exposes. The source repository settings in the manifest are reference
+data for the owner. [GitHub Actions REST documentation](https://docs.github.com/en/rest/actions/permissions)
 
 If a required read fails, a managed ruleset differs, or read-back is
 inconclusive, stop and review the destination as the owner. A failed run can
@@ -79,7 +95,7 @@ leave existing rulesets in place.
 | --- | --- |
 | Default branch and merge policy | Inspect the resolved branch, both rulesets and their bypass lists, inherited rulesets, and legacy branch protection. Preserve existing protections. Review the effective squash-only policy for the protected branch. |
 | CODEOWNERS and access | Update CODEOWNERS for the destination through the normal review process. Verify the owner is eligible and the development account and integration have development-branch and PR access without admin or bypass. |
-| GitHub Actions | Review allowed actions and full commit SHA pinning, workflow token permissions, and check execution on actual pull requests. |
+| GitHub Actions | Review workflow compatibility with the enforced policy and verify check execution on actual pull requests. Inspect organization or enterprise restrictions and private fork workflow settings where applicable. |
 | Security features | Review Dependabot alerts, security updates and dependency graph, private vulnerability reporting, secret scanning, and push protection. Use an owner session to resolve any unsupported or unreadable status. Record unavailable features and obtain owner review for any exception. |
 | Effective enforcement | In an authorized disposable repository with equivalent settings, confirm the development identity can publish a development branch and open a PR but cannot update, force-push, delete, or merge the protected branch. Confirm a failed or missing required check or an unresolved required conversation blocks merging and that the separate owner can merge a compliant PR. |
 

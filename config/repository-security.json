@@ -54,7 +54,15 @@
     "actions": {
       "default_workflow_permissions": "read",
       "can_approve_pull_request_reviews": false,
-      "pin_actions_to_full_commit_sha": true
+      "pin_actions_to_full_commit_sha": true,
+      "allowed_actions": "selected",
+      "selected_actions": {
+        "github_owned_allowed": true,
+        "verified_allowed": false,
+        "patterns_allowed": []
+      },
+      "artifact_and_log_retention_max_days": 90,
+      "fork_pr_contributor_approval": "all_external_contributors"
     },
     "private_vulnerability_reporting": true,
     "enable_where_supported": [

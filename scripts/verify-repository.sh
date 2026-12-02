@@ -85,13 +85,20 @@ security_load_policy() {
         .schema_version == 1
         and [.rulesets[].path] == ["rulesets/protect-main-branch.json", "rulesets/owner-only-merge.json"]
         and .documented_policy.actions.default_workflow_permissions == "read"
-        and .documented_policy.actions.can_approve_pull_request_reviews == false
+        and (.documented_policy.actions |
+            .can_approve_pull_request_reviews == false
+            and .pin_actions_to_full_commit_sha == true
+            and .allowed_actions == "selected"
+            and .selected_actions == {github_owned_allowed:true,verified_allowed:false,patterns_allowed:[]}
+            and .artifact_and_log_retention_max_days == 90
+            and .fork_pr_contributor_approval == "all_external_contributors")
         and .documented_policy.private_vulnerability_reporting == true
         and (.documented_policy.enable_where_supported | sort) ==
             ["dependabot_alerts", "dependency_analysis", "secret_scanning", "secret_scanning_push_protection"]
         and (.verified_repository_files.baseline_workflow.required_check | type == "string" and length > 0)
         and (.deployment.owner_actor_resolution.token | type == "string" and length > 0)
     ' "$config"
+    actions_policy=$(jq -c .documented_policy.actions "$config")
     check_name=$(jq -r .verified_repository_files.baseline_workflow.required_check "$config")
     token=$(jq -r .deployment.owner_actor_resolution.token "$config")
     primary=$(jq -ce . "$root/rulesets/protect-main-branch.json")
@@ -166,12 +173,114 @@ security_plan() {
     printf 'Pending: %s.\n' "$2"
 }
 
+security_inspect_actions() {
+    local current allowed selected retention approval desired github_owned approval_policy retention_limit
+    current=$(security_read "$actions_endpoint")
+    jq -e '.enabled == true' <<<"$current" >/dev/null ||
+        security_error 'GitHub Actions is disabled or unreadable. The required baseline check cannot be guaranteed.'
+    jq -e '
+        (.allowed_actions == "all" or .allowed_actions == "local_only" or .allowed_actions == "selected")
+        and (.sha_pinning_required | type == "boolean")
+    ' <<<"$current" >/dev/null ||
+        security_error 'Allowed Actions policy or full SHA pinning is unreadable or unsupported.'
+    allowed=$(jq -r .allowed_actions <<<"$current")
+    desired=$(jq -r .allowed_actions <<<"$actions_policy")
+    permissions_payload=$(jq -c --arg desired "$desired" '
+        {enabled,allowed_actions,sha_pinning_required:true}
+        | if .allowed_actions == "all" then .allowed_actions = $desired else . end
+    ' <<<"$current")
+    if [[ $previous == actions_policy && $applied_actions_mode == local_only && $allowed != local_only ]]; then
+        security_error 'Read-back did not preserve the local-only Actions policy.'
+    fi
+    if [[ $allowed == all || $(jq -r .sha_pinning_required <<<"$current") == false ]]; then
+        security_plan actions_policy 'Restrict Actions to the selected or existing local-only policy and require full commit SHA pinning'
+    else
+        printf 'Verified Actions policy (%s) and full commit SHA pinning.\n' "$allowed"
+    fi
+
+    selected_before_permissions=''
+    if [[ $allowed == selected ]]; then
+        selected=$(security_read "$actions_endpoint/selected-actions")
+        security_json '
+            (.github_owned_allowed | type == "boolean")
+            and (.verified_allowed | type == "boolean")
+        ' <<<"$selected"
+        if [[ $previous == actions_policy && -n $applied_selected_before_permissions ]]; then
+            jq -e --argjson before "$applied_selected_before_permissions" '
+                ($before.github_owned_allowed or (.github_owned_allowed | not))
+                and ($before.verified_allowed or (.verified_allowed | not))
+                and (([
+                    $before.patterns_allowed[]? | select(test("^\\s*!"))
+                ] - (.patterns_allowed // [])) == [])
+            ' <<<"$selected" >/dev/null ||
+                security_error 'Actions permissions read-back did not preserve existing selected restrictions.'
+        fi
+        selected_before_permissions=$selected
+        github_owned=$(jq -r .github_owned_allowed <<<"$selected")
+        if [[ $previous == actions_policy && $applied_actions_from_all == true ]]; then
+            # This policy previously allowed all actions, including GitHub-owned actions.
+            github_owned=$(jq -r .selected_actions.github_owned_allowed <<<"$actions_policy")
+        fi
+        selected_payload=$(jq -c --argjson github "$github_owned" '
+            {github_owned_allowed:$github, verified_allowed:false}
+        ' <<<"$actions_policy")
+        if [[ $visibility == public ]]; then
+            security_json '.patterns_allowed | type == "array" and all(.[]; type == "string")' <<<"$selected"
+            selected_payload=$(jq -c --argjson live "$selected" '
+                .patterns_allowed = [$live.patterns_allowed[] | select(test("^\\s*!"))]
+            ' <<<"$selected_payload")
+        fi
+        if [[ $previous == selected_actions ]]; then
+            jq -e --argjson sent "$applied_actions_payload" '
+                (.github_owned_allowed == $sent.github_owned_allowed)
+                and (($sent | has("patterns_allowed") | not) or
+                    (($sent.patterns_allowed - .patterns_allowed) == []))
+            ' <<<"$selected" >/dev/null || security_error 'Selected Actions read-back did not preserve the requested restrictions.'
+        fi
+        if ! jq -e --argjson want "$selected_payload" 'contains($want)
+            and (($want | has("patterns_allowed") | not) or .patterns_allowed == $want.patterns_allowed)
+        ' <<<"$selected" >/dev/null; then
+            security_plan selected_actions 'Restrict selected Actions to the approved GitHub-owned policy and remove external allow entries'
+        else
+            printf 'Verified selected Actions settings, including any stricter restrictions.\n'
+        fi
+    elif [[ $allowed == all ]]; then
+        printf 'Selected Actions settings will be inspected after switching to selected policy.\n'
+    elif [[ $previous == selected_actions ]]; then
+        security_error 'Selected Actions policy changed during read-back.'
+    fi
+    if [[ $visibility != public ]]; then
+        printf 'External Actions allowlist patterns are unsupported for nonpublic repositories.\n'
+    fi
+    actions_from_all=false
+    if [[ $allowed == all ]]; then actions_from_all=true; fi
+
+    retention=$(security_read "$actions_endpoint/artifact-and-log-retention")
+    security_json '.days | type == "number" and . >= 1 and floor == .' <<<"$retention"
+    retention_limit=$(jq -r .artifact_and_log_retention_max_days <<<"$actions_policy")
+    if [[ $(jq -r .days <<<"$retention") -gt $retention_limit ]]; then
+        security_plan actions_retention "Limit Actions artifact and log retention to $retention_limit days"
+    else
+        printf 'Verified Actions retention of at most %s days.\n' "$retention_limit"
+    fi
+
+    approval=$(security_read "$actions_endpoint/fork-pr-contributor-approval")
+    security_json '
+        .approval_policy == "first_time_contributors_new_to_github"
+        or .approval_policy == "first_time_contributors"
+        or .approval_policy == "all_external_contributors"
+    ' <<<"$approval"
+    approval_policy=$(jq -r .fork_pr_contributor_approval <<<"$actions_policy")
+    if [[ $(jq -r .approval_policy <<<"$approval") != "$approval_policy" ]]; then
+        security_plan actions_approval 'Require maintainer approval for all external contributors’ fork PR workflows'
+    else
+        printf 'Verified approval for all external contributors’ fork PR workflows.\n'
+    fi
+}
+
 security_inspect() {
     local actions reporting alerts status feature
     pending=()
-    actions=$(security_read "$endpoint/actions/permissions")
-    jq -e '.enabled == true' <<<"$actions" >/dev/null ||
-        security_error 'GitHub Actions is disabled or unreadable. The required baseline check cannot be guaranteed.'
     actions=$(security_read "$endpoint/actions/permissions/workflow")
     security_json '
         (.default_workflow_permissions == "read" or .default_workflow_permissions == "write")
@@ -182,6 +291,8 @@ security_inspect() {
     else
         printf 'Verified default workflow permissions and Actions PR approval policy.\n'
     fi
+
+    security_inspect_actions
 
     reporting=$(security_read "$endpoint/private-vulnerability-reporting")
     security_json '.enabled | type == "boolean"' <<<"$reporting"
@@ -206,7 +317,7 @@ security_inspect() {
     else
         printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n'
     fi
-    printf 'Manual verification required: dependency analysis, legacy protection, action SHA pinning, CODEOWNERS eligibility, and effective access and merge enforcement.\n'
+    printf 'Manual verification required: dependency analysis, legacy protection, workflow compatibility, CODEOWNERS eligibility, and effective access and merge enforcement.\n'
     printf 'Source repository settings in the manifest are reference values.\n'
 
     rulesets=$(security_read "$endpoint/rulesets?includes_parents=true&per_page=100" --paginate)
@@ -224,6 +335,24 @@ security_apply() {
         actions)
             method=PUT path="$endpoint/actions/permissions/workflow"
             payload='{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}'
+            ;;
+        actions_policy)
+            method=PUT path=$actions_endpoint payload=$permissions_payload
+            applied_actions_mode=$(jq -r .allowed_actions <<<"$payload")
+            applied_selected_before_permissions=$selected_before_permissions
+            applied_actions_from_all=$actions_from_all
+            ;;
+        selected_actions)
+            method=PUT path="$actions_endpoint/selected-actions" payload=$selected_payload
+            applied_actions_payload=$payload
+            ;;
+        actions_retention)
+            method=PUT path="$actions_endpoint/artifact-and-log-retention"
+            payload=$(jq -c '{days:.artifact_and_log_retention_max_days}' <<<"$actions_policy")
+            ;;
+        actions_approval)
+            method=PUT path="$actions_endpoint/fork-pr-contributor-approval"
+            payload=$(jq -c '{approval_policy:.fork_pr_contributor_approval}' <<<"$actions_policy")
             ;;
         reporting)
             method=PUT path="$endpoint/private-vulnerability-reporting"
@@ -249,6 +378,9 @@ repository_security_main() {
     local mode=$1 target='' requested_owner='' apply=false flag='' operation previous='' completed=0
     local endpoint repo_state repository_id default_branch owner_id root check_name check_app_id
     local primary secondary rulesets initial_identity initial_repository_id initial_branch
+    local actions_endpoint actions_policy permissions_payload selected_payload visibility
+    local actions_from_all applied_actions_from_all=false applied_actions_payload='' applied_actions_mode=''
+    local selected_before_permissions applied_selected_before_permissions=''
     local -a pending
     shift
     while (($#)); do
@@ -273,6 +405,9 @@ repository_security_main() {
     root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
     endpoint="repos/$target"
     security_verify_owner
+    actions_endpoint="$endpoint/actions/permissions"
+    visibility=$(jq -er '.visibility | select(. == "public" or . == "private" or . == "internal")' <<<"$repo_state") ||
+        security_error 'Repository visibility is unreadable.'
     initial_identity=$owner_id initial_repository_id=$repository_id initial_branch=$default_branch
     security_load_policy
     printf 'Target: github.com/%s (default branch %s).\n' "$target" "$default_branch"
@@ -296,7 +431,7 @@ repository_security_main() {
         fi
         if [[ $mode == verify ]]; then security_error 'Managed settings differ from the approved baseline.'; fi
         if [[ $apply == false ]]; then printf 'Dry run complete.\n'; return; fi
-        (( completed < 6 )) || security_error 'Repository settings changed during deployment. Review before retrying.'
+        (( completed < 10 )) || security_error 'Repository settings changed during deployment. Review before retrying.'
         previous=${pending[0]}
         if [[ $previous == primary || $previous == secondary ]]; then
             security_check_baseline
@@ -304,7 +439,8 @@ repository_security_main() {
         security_apply "$previous"
         completed=$((completed + 1))
         security_verify_owner
-        [[ $owner_id == "$initial_identity" && $repository_id == "$initial_repository_id" && $default_branch == "$initial_branch" ]] ||
+        [[ $owner_id == "$initial_identity" && $repository_id == "$initial_repository_id" && $default_branch == "$initial_branch" &&
+            $(jq -r .visibility <<<"$repo_state") == "$visibility" ]] ||
             security_error 'Repository or owner identity changed during deployment.'
     done
 }

@@ -11,8 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "octocat/example"
 API_REPO = f"repos/{REPO}"
+ACTIONS = f"{API_REPO}/actions/permissions"
 EXPECTED_WRITES = [
-    f"PUT {API_REPO}/actions/permissions/workflow",
+    f"PUT {ACTIONS}/workflow",
+    f"PUT {ACTIONS}",
+    f"PUT {ACTIONS}/selected-actions",
+    f"PUT {ACTIONS}/artifact-and-log-retention",
+    f"PUT {ACTIONS}/fork-pr-contributor-approval",
     f"PUT {API_REPO}/private-vulnerability-reporting",
     f"PATCH {API_REPO}",
     f"PATCH {API_REPO}",
@@ -72,6 +77,9 @@ class RepositoryHardeningTests(unittest.TestCase):
         output = self.call_script("initialize", "--apply")
         self.assertEqual(output.count("Confirmed read-back for"), len(EXPECTED_WRITES))
         self.assertEqual(self.writes(), EXPECTED_WRITES)
+        self.assertEqual(json.loads((self.state / "actions-selected.json").read_text()), {
+            "github_owned_allowed": True, "verified_allowed": False, "patterns_allowed": [],
+        })
         self.call_script("verify")
         self.call_script("verify", "--apply", succeeds=False)
         self.call_script("initialize", "--apply")
@@ -113,7 +121,59 @@ class RepositoryHardeningTests(unittest.TestCase):
         output = self.call_script("initialize", "--apply")
         for feature in ("secret_scanning", "secret_scanning_push_protection", "Dependabot vulnerability alerts"):
             self.assertIn(f"Unverified or unsupported: {feature}.", output)
-        self.assertEqual(self.writes(), [*EXPECTED_WRITES[:2], *EXPECTED_WRITES[-2:]])
+        self.assertEqual(self.writes(), [write for write in EXPECTED_WRITES if not write.startswith("PATCH ")])
+
+    def set_actions(self, setting, value):
+        (self.state / f"actions-{setting}.json").write_text(json.dumps(value))
+
+    def test_local_only_and_shorter_retention_are_preserved(self):
+        self.set_actions("policy", {"enabled": True, "allowed_actions": "local_only", "sha_pinning_required": False})
+        self.set_actions("retention", {"days": 30})
+        self.call_script("initialize", "--apply")
+        self.assertEqual(json.loads((self.state / "actions-policy.json").read_text()), {
+            "enabled": True, "allowed_actions": "local_only", "sha_pinning_required": True,
+        })
+        for path in ("selected-actions", "artifact-and-log-retention"):
+            self.assertNotIn(f"PUT {ACTIONS}/{path}", self.writes())
+        self.call_script("verify")
+
+    def test_selected_policy_preserves_github_owned_block_and_deny_patterns(self):
+        self.set_actions("policy", {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": False})
+        self.set_actions("selected", {
+            "github_owned_allowed": False, "verified_allowed": True,
+            "patterns_allowed": ["external/*", "!actions/example@*"],
+        })
+        self.call_script("initialize", "--apply")
+        self.assertEqual(json.loads((self.state / "actions-selected.json").read_text()), {
+            "github_owned_allowed": False, "verified_allowed": False,
+            "patterns_allowed": ["!actions/example@*"],
+        })
+        self.call_script("verify")
+
+    def test_nonpublic_repository_skips_unsupported_patterns(self):
+        (self.state / "private").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("allowlist patterns are unsupported for nonpublic repositories", output)
+        self.assertNotIn("patterns_allowed", json.loads((self.state / "actions-selected.json").read_text()))
+
+    def test_unreadable_actions_setting_blocks_all_writes(self):
+        (self.state / "retention-unreadable").touch()
+        output = self.call_script("initialize", "--apply", succeeds=False)
+        self.assertIn(f"GET {ACTIONS}/artifact-and-log-retention failed", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_unconfirmed_selected_settings_stop_apply(self):
+        (self.state / "discard-selected").touch()
+        output = self.call_script("initialize", "--apply", succeeds=False)
+        self.assertIn("Selected Actions read-back did not preserve", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:3])
+
+    def test_verifier_rejects_actions_drift(self):
+        self.call_script("initialize", "--apply")
+        self.set_actions("approval", {"approval_policy": "first_time_contributors"})
+        output = self.call_script("verify", succeeds=False)
+        self.assertIn("Require maintainer approval for all external contributors", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
 
     def test_verification_fails_on_ruleset_mismatch_and_apply_preserves_it(self):
         self.call_script("initialize", "--apply")
