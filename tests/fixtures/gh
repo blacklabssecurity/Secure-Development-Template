@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Local GitHub CLI fixture. Every request is handled without networking."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+REPO = "repos/octocat/example"
+SHA = "a" * 40
+SCANNING = ("secret_scanning", "secret_scanning_push_protection")
+
+
+def read_response(state, route):
+    if route == REPO:
+        response = {
+            "id": 5,
+            "full_name": "octocat/different" if (state / "wrong-repo").exists() else "octocat/example",
+            "permissions": {"admin": True},
+            "archived": False,
+            "disabled": False,
+            "default_branch": "main",
+            "owner": {"login": "octocat", "id": 999, "type": "User"},
+        }
+        if not (state / "unsupported").exists():
+            response["security_and_analysis"] = {
+                feature: {"status": "enabled" if (state / feature).exists() else "disabled"}
+                for feature in SCANNING
+            }
+        return response
+    if route == "user":
+        login = "blacklabssecurity-dev" if (state / "wrong-identity").exists() else "octocat"
+        return {"login": login, "id": 999}
+    if route == "users/octocat":
+        return {"login": "octocat", "id": 999, "type": "User"}
+    if route == f"{REPO}/branches/main":
+        return {"commit": {"sha": SHA}}
+    if route == f"{REPO}/commits/{SHA}/check-runs":
+        return {"check_runs": [{
+            "name": "Validate Secure Development Baseline",
+            "app": {"id": 15368},
+            "status": "completed",
+            "conclusion": "success",
+        }]}
+    if route == f"{REPO}/actions/permissions":
+        return {"enabled": True}
+    if route == f"{REPO}/actions/permissions/workflow":
+        hardened = (state / "actions").exists()
+        return {
+            "default_workflow_permissions": "read" if hardened else "write",
+            "can_approve_pull_request_reviews": not hardened,
+        }
+    if route == f"{REPO}/private-vulnerability-reporting":
+        if (state / "read-failure").exists():
+            sys.exit("mock API failure with synthetic-secret")
+        return {"enabled": (state / "reporting").exists()}
+    if route == f"{REPO}/vulnerability-alerts":
+        if (state / "unsupported").exists():
+            print("HTTP/2.0 404 Not Found")
+            sys.exit(1)
+        print("HTTP/2.0 204 No Content\n")
+        sys.exit(0)
+    if route == f"{REPO}/rulesets":
+        # Put the managed rulesets on the second page.
+        print("[]")
+        return [
+            {
+                "name": json.loads(path.read_text())["name"],
+                "id": int(path.stem),
+                "source_type": "Repository",
+                "source": "octocat/example",
+            }
+            for path in sorted(state.glob("[0-9].json"))
+        ]
+    if route.startswith(f"{REPO}/rulesets/"):
+        result = json.loads((state / f"{route.rsplit('/', 1)[-1]}.json").read_text())
+        if (state / "hidden-bypass").exists():
+            del result["bypass_actors"]
+        return result
+    sys.exit(f"Unexpected mock read: {route}")
+
+
+def write_response(state, method, route, payload):
+    if (state / "write-failure").exists():
+        sys.exit("mock write rejected")
+    if (state / "discard-write").exists():
+        return
+    if (method, route) == ("PUT", f"{REPO}/actions/permissions/workflow"):
+        assert payload == {
+            "default_workflow_permissions": "read",
+            "can_approve_pull_request_reviews": False,
+        }
+        (state / "actions").touch()
+    elif (method, route) == ("PUT", f"{REPO}/private-vulnerability-reporting"):
+        assert payload is None
+        (state / "reporting").touch()
+    elif (method, route) == ("PATCH", REPO):
+        features = payload["security_and_analysis"]
+        assert len(features) == 1
+        for feature, value in features.items():
+            assert feature in SCANNING and value == {"status": "enabled"}
+            (state / feature).touch()
+    elif (method, route) == ("POST", f"{REPO}/rulesets"):
+        assert payload["enforcement"] == "active"
+        if payload["name"] == "Protect-Main-Branch":
+            assert payload["bypass_actors"] == []
+            identifier = 1
+        else:
+            assert payload["name"] == "Owner-Only-Merge"
+            assert (state / "1.json").exists()
+            assert payload["bypass_actors"] == [
+                {"actor_id": 999, "actor_type": "User", "bypass_mode": "always"}
+            ]
+            identifier = 2
+        with (state / f"{identifier}.json").open("x") as ruleset:
+            json.dump(payload, ruleset)
+    else:
+        sys.exit(f"Unexpected mock write: {method} {route}")
+
+
+def main():
+    args = sys.argv[1:]
+    assert args[0] == "api" and args[args.index("--hostname") + 1] == "github.com"
+    assert os.environ.get("GH_DEBUG") == ""
+    index = args.index("--method")
+    method, endpoint = args[index + 1:index + 3]
+    route = endpoint.partition("?")[0]
+    state = Path(os.environ["MOCK_GH_STATE"])
+    with (state / "requests").open("a") as log:
+        log.write(f"{method} {endpoint}\n")
+    if method == "GET":
+        if route.endswith(("/rulesets", "/check-runs")):
+            assert "--paginate" in args
+        if route.endswith("/rulesets"):
+            assert "includes_parents=true" in endpoint
+        print(json.dumps(read_response(state, route)))
+    else:
+        payload = json.load(sys.stdin) if "--input" in args else None
+        write_response(state, method, route, payload)
+
+
+if __name__ == "__main__":
+    main()

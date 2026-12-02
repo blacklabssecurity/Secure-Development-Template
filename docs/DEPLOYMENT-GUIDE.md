@@ -1,0 +1,108 @@
+# Repository security deployment
+
+Repository owners can use the manifest and rulesets to harden a repository on
+GitHub.com. Creating a repository from the template copies the files. Configure
+and verify the destination's GitHub settings separately.
+
+## Owner session and prerequisites
+
+- Use Bash, GitHub CLI (`gh`), and `jq` from an owner-controlled workstation.
+  Authenticate `gh` as the authorized individual with repository administration
+  access. Apply requires administration write access for the managed endpoints.
+  Keep credentials in the owner's approved credential store.
+- For a personal repository, run as the repository owner. For an
+  organization-owned repository, the organization must designate an individual
+  with repository administration access. Add `--owner LOGIN` to every command
+  below for that individual. The scripts verify the authenticated login and
+  numeric user ID and use that ID for the individual bypass actor.
+- Keep the owner session, credentials, and owner-authorized connectors outside
+  Codex. Give Codex a separate non-admin development identity with access to
+  publish development branches and open pull requests and with zero
+  protected-branch bypass. The template uses `blacklabssecurity-dev`.
+  Verify the connector's effective identity and permissions independently of
+  network restrictions. The owner handles deployment and final merges.
+- Review active and inherited rulesets, legacy protection, existing bypass
+  actors, Actions policy, and security features in GitHub Settings. Record
+  existing controls before applying. Keep all existing protections in place.
+- Confirm the workflow triggers on pull requests to the destination default
+  branch and on pushes to that branch. Adapt the branch filters through the
+  repository's normal review process if the destination uses a different branch.
+  Run the baseline workflow successfully on the current default-branch tip
+  before deployment. The scripts check the approved check name and GitHub App
+  ID on that commit. Confirm separately that the check runs on proposed changes.
+
+## Plan, apply, and verify
+
+Use the approved revision of the template. Run these commands from its root
+and replace `OWNER/REPO` with the destination repository.
+
+1. Review the read-only plan.
+
+   ```bash
+   scripts/initialize-repository.sh --repo OWNER/REPO
+   ```
+
+2. After the owner reviews the plan, apply the supported changes.
+
+   ```bash
+   scripts/initialize-repository.sh --repo OWNER/REPO --apply
+   ```
+
+3. Run the read-only verifier and review every reported item.
+
+   ```bash
+   scripts/verify-repository.sh --repo OWNER/REPO
+   ```
+
+The initializer creates missing active rulesets, with `Protect-Main-Branch`
+before `Owner-Only-Merge` when both are missing. The primary ruleset has an
+empty bypass list. The secondary ruleset permits only the authorized individual
+owner to bypass its branch update restriction. Both target the default branch.
+Each apply operation is followed by a read-back. A repeat apply skips settings
+already in the desired state.
+
+The scripts manage default Actions token permissions and Actions PR approvals,
+private vulnerability reporting, and scanning settings whose state the API
+exposes. Repository-wide Actions must already be enabled. The source repository
+settings in the manifest are reference data for the owner.
+
+If a required read fails, a managed ruleset differs, or read-back is
+inconclusive, stop and review the destination as the owner. A failed run can
+leave earlier verified changes in place. Resolve the cause and run the dry-run
+plan again before continuing. For a stronger existing ruleset, retain its
+protections and resolve the policy difference through owner review. The scripts
+leave existing rulesets in place.
+
+## Manual controls and deployment evidence
+
+| Control | Owner verification |
+| --- | --- |
+| Default branch and merge policy | Inspect the resolved branch, both rulesets and their bypass lists, inherited rulesets, and legacy branch protection. Preserve existing protections. Review the effective squash-only policy for the protected branch. |
+| CODEOWNERS and access | Update CODEOWNERS for the destination through the normal review process. Verify the owner is eligible and the development account and integration have development-branch and PR access without admin or bypass. |
+| GitHub Actions | Review allowed actions and full commit SHA pinning, workflow token permissions, and check execution on actual pull requests. |
+| Security features | Review Dependabot alerts, security updates and dependency graph, private vulnerability reporting, secret scanning, and push protection. Use an owner session to resolve any unsupported or unreadable status. Record unavailable features and obtain owner review for any exception. |
+| Effective enforcement | In an authorized disposable repository with equivalent settings, confirm the development identity can publish a development branch and open a PR but cannot update, force-push, delete, or merge the protected branch. Confirm a failed or missing required check or an unresolved required conversation blocks merging and that the separate owner can merge a compliant PR. |
+
+Record the destination, configuration revision, verified controls, manual test
+results, and any unresolved or unsupported settings. A successful script run
+covers the managed checks it completed. Complete the manual checks before
+signing off on enforcement.
+
+## Local validation
+
+The mock suite uses a fixture instead of the installed GitHub CLI. It exercises
+dry-run, repeated apply, target and identity checks, API failures, unsupported
+features, and read-back or verification mismatches without accessing GitHub.
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n scripts/initialize-repository.sh
+bash -n scripts/verify-repository.sh
+for file in config/repository-security.json rulesets/*.json; do jq -e . "$file" >/dev/null || exit 1; done
+bash scripts/validate-baseline.sh
+```
+
+See [Branch Protection](BRANCH-PROTECTION.md),
+[Codex Workflow](CODEX-WORKFLOW.md), and
+[Security Validation](SECURITY-VALIDATION.md) for the governing policy and
+sandbox evidence.
