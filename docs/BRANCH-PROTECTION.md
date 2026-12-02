@@ -156,7 +156,9 @@ An individual-user bypass does not independently distinguish between a human own
 
 Codex and other development integrations must have their effective permissions independently reviewed and tested.
 
-Technical owner-only merge enforcement must not be declared fully validated until authorized and unauthorized merge behavior has been demonstrated.
+Development integrations must authenticate as a separate non-admin identity with no protected-branch bypass. The owner must keep owner credentials and owner-authorized connections outside the development environment and use a separate owner session for compliant merges. Verify connector permissions independently of runtime network restrictions.
+
+Technical owner-only merge enforcement must not be declared fully validated until authorized and unauthorized merge behavior has been demonstrated. Use the [sandbox validation record](SECURITY-VALIDATION.md) for the observed outcomes and evidence limits.
 
 Administrative authority to modify repository settings remains a separate security consideration.
 

@@ -85,9 +85,7 @@ The failure of one security control should not automatically result in the compr
 
 Repository administration, development implementation and final merge authorization should remain logically separated.
 
-Where supported, development agents should operate with effective permissions distinct from the repository administrator.
-
-An identity that performs development should not automatically receive administrative or final merge authority.
+Development agents must operate through a dedicated non-admin GitHub identity separate from the repository owner. Grant only the access necessary to publish development branches and prepare pull requests. Keep repository administration, protected-branch bypass and final merge authority isolated from the development identity.
 
 Where technical separation cannot be established, the limitation must be documented and compensating controls evaluated.
 
@@ -340,7 +338,9 @@ Effective permissions must be inspected and validated.
 
 If a development integration can exercise the repository owner's administrative or merge privileges, technical owner-only separation has not been established.
 
-This limitation must be recorded and addressed through supported permission separation or approved compensating controls.
+Keep owner credentials and owner-authorized connections outside development environments. Verify the connector's effective GitHub permissions independently of workspace network restrictions. Network policy controls runtime egress, while GitHub authorizes connector calls under the connector's effective identity and grants.
+
+Suspend GitHub development writes if identity separation cannot be verified. See the [sandbox validation record](SECURITY-VALIDATION.md) for evidence and coverage limits.
 
 ## 8. Repository Governance Architecture
 
