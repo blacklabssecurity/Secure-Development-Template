@@ -1,0 +1,346 @@
+"""Run with python3 -m unittest discover -s tests -v. Uses a local gh fixture."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "octocat/example"
+API_REPO = f"repos/{REPO}"
+MERGE = {
+    "allow_squash_merge": True, "allow_merge_commit": False,
+    "allow_rebase_merge": False, "allow_auto_merge": False,
+}
+DEPENDABOT_ALERTS = f"{API_REPO}/vulnerability-alerts"
+DEPENDABOT_UPDATES = f"{API_REPO}/automated-security-fixes"
+CODEQL = f"{API_REPO}/code-scanning/default-setup"
+ACTIONS = f"{API_REPO}/actions/permissions"
+EXPECTED_WRITES = [
+    f"PUT {ACTIONS}/workflow",
+    f"PUT {ACTIONS}",
+    f"PUT {ACTIONS}/selected-actions",
+    f"PUT {ACTIONS}/artifact-and-log-retention",
+    f"PUT {ACTIONS}/fork-pr-contributor-approval",
+    f"PUT {API_REPO}/private-vulnerability-reporting",
+    f"PATCH {API_REPO}",
+    f"PATCH {API_REPO}",
+    f"POST {API_REPO}/rulesets",
+    f"POST {API_REPO}/rulesets",
+]
+
+
+class RepositoryHardeningTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        bin_path = self.state / "bin"
+        bin_path.mkdir()
+        mock = bin_path / "gh"
+        shutil.copyfile(ROOT / "tests/fixtures/gh", mock)
+        mock.chmod(0o700)
+        self.env = {
+            **os.environ,
+            "MOCK_GH_STATE": str(self.state),
+            "PATH": f"{bin_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_DEBUG": "api",
+        }
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            self.env.pop(name, None)
+
+    def call_script(self, script, *flags, expected=0):
+        run = subprocess.run(
+            ["bash", str(ROOT / f"scripts/{script}-repository.sh"), "--repo", REPO, *flags],
+            cwd=self.state,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        output = run.stdout + run.stderr
+        self.assertEqual(run.returncode, expected, output)
+        return output
+
+    def writes(self):
+        log = self.state / "requests"
+        if not log.exists():
+            return []
+        return [line for line in log.read_text().splitlines() if not line.startswith("GET ")]
+
+    def test_dry_run_defaults_to_read_only(self):
+        output = self.call_script("initialize")
+        self.assertIn("Dry run complete", output)
+        self.assertIn("Create active Owner-Only-Merge ruleset", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_apply_is_idempotent_and_verifier_is_read_only(self):
+        output = self.call_script("initialize", "--apply")
+        self.assertEqual(output.count("Confirmed read-back for"), len(EXPECTED_WRITES))
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        self.assertEqual(json.loads((self.state / "actions-selected.json").read_text()), {
+            "github_owned_allowed": True, "verified_allowed": False, "patterns_allowed": [],
+        })
+        self.call_script("verify", "--confirm-manual-review")
+        self.call_script("verify", "--apply", expected=1)
+        self.call_script("initialize", "--apply")
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_wrong_identity_fails_before_writes(self):
+        (self.state / "wrong-identity").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("authorized individual owner", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_wrong_repository_response_fails_before_writes(self):
+        (self.state / "wrong-repo").touch()
+        self.call_script("initialize", "--apply", expected=1)
+        self.assertEqual((self.state / "requests").read_text().splitlines(), [f"GET {API_REPO}"])
+        self.assertEqual(self.writes(), [])
+
+    def test_read_failure_blocks_apply_and_hides_api_diagnostics(self):
+        (self.state / "read-failure").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn(f"GET {API_REPO}/private-vulnerability-reporting failed", output)
+        self.assertNotIn("synthetic-secret", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_write_failure_stops_apply(self):
+        (self.state / "write-failure").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn(f"{EXPECTED_WRITES[0]} failed", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
+
+    def test_unconfirmed_write_stops_apply(self):
+        (self.state / "discard-write").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("Read-back did not confirm", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
+
+    def test_unsupported_optional_settings_are_reported_and_skipped(self):
+        (self.state / "unsupported").touch()
+        output = self.call_script("initialize", "--apply")
+        for feature in (
+            "secret_scanning", "secret_scanning_push_protection",
+            "Dependabot vulnerability alerts", "Dependabot security updates", "CodeQL default setup",
+        ):
+            self.assertIn(f"Unverified or unsupported: {feature}.", output)
+        self.assertEqual(self.writes(), [write for write in EXPECTED_WRITES if not write.startswith("PATCH ")])
+
+    def set_actions(self, setting, value):
+        (self.state / f"actions-{setting}.json").write_text(json.dumps(value))
+
+    def test_local_only_and_shorter_retention_are_preserved(self):
+        self.set_actions("policy", {"enabled": True, "allowed_actions": "local_only", "sha_pinning_required": False})
+        self.set_actions("retention", {"days": 30})
+        self.call_script("initialize", "--apply")
+        self.assertEqual(json.loads((self.state / "actions-policy.json").read_text()), {
+            "enabled": True, "allowed_actions": "local_only", "sha_pinning_required": True,
+        })
+        for path in ("selected-actions", "artifact-and-log-retention"):
+            self.assertNotIn(f"PUT {ACTIONS}/{path}", self.writes())
+        self.call_script("verify", "--confirm-manual-review")
+
+    def test_selected_policy_preserves_github_owned_block_and_deny_patterns(self):
+        self.set_actions("policy", {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": False})
+        self.set_actions("selected", {
+            "github_owned_allowed": False, "verified_allowed": True,
+            "patterns_allowed": ["external/*", "!actions/example@*"],
+        })
+        self.call_script("initialize", "--apply")
+        self.assertEqual(json.loads((self.state / "actions-selected.json").read_text()), {
+            "github_owned_allowed": False, "verified_allowed": False,
+            "patterns_allowed": ["!actions/example@*"],
+        })
+        self.call_script("verify", "--confirm-manual-review")
+
+    def test_nonpublic_repository_skips_unsupported_patterns(self):
+        (self.state / "private").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("allowlist patterns are unsupported for nonpublic repositories", output)
+        self.assertNotIn("patterns_allowed", json.loads((self.state / "actions-selected.json").read_text()))
+
+    def test_unreadable_actions_setting_blocks_all_writes(self):
+        (self.state / "retention-unreadable").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn(f"GET {ACTIONS}/artifact-and-log-retention failed", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_unconfirmed_selected_settings_stop_apply(self):
+        (self.state / "discard-selected").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("Selected Actions read-back did not preserve", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:3])
+
+    def test_verifier_rejects_actions_drift(self):
+        self.call_script("initialize", "--apply")
+        self.set_actions("approval", {"approval_policy": "first_time_contributors"})
+        output = self.call_script("verify", expected=1)
+        self.assertIn("Require maintainer approval for all external contributors", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_dependabot_alerts_then_updates_and_squash_only_merge(self):
+        for flag in ("alerts-disabled", "updates-disabled"):
+            (self.state / flag).touch()
+        merge = self.state / "merge.json"
+        merge.write_text(json.dumps({key: not value for key, value in MERGE.items()}))
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Confirmed read-back for dependabot_alerts", output)
+        self.assertIn("Confirmed read-back for dependabot_updates", output)
+        self.assertIn("Confirmed read-back for merge", output)
+        self.assertEqual(json.loads(merge.read_text()), MERGE)
+        expected = [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}", f"PUT {DEPENDABOT_UPDATES}",
+                    f"PATCH {API_REPO}", *EXPECTED_WRITES[-2:]]
+        self.call_script("verify", "--confirm-manual-review")
+        self.call_script("initialize", "--apply")
+        self.assertEqual(self.writes(), expected)
+
+    def test_dependabot_paused_updates_are_reported_for_manual_review(self):
+        (self.state / "updates-paused").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Dependabot security updates are enabled but paused", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        self.assertIn("Dependabot security updates are enabled but paused",
+                      self.call_script("verify", "--confirm-manual-review", expected=2))
+
+    def test_ambiguous_dependabot_404_is_manual(self):
+        (self.state / "alerts-disabled").touch()
+        (self.state / "updates-unreadable").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Unverified or unsupported: Dependabot vulnerability alerts", output)
+        self.assertIn("Unverified or unsupported: Dependabot security updates", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_dependabot_alerts_failed_readback_blocks_updates(self):
+        for flag in ("alerts-disabled", "updates-disabled", "discard-alerts"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("Dependabot alerts read-back did not confirm", output)
+        self.assertEqual(self.writes(), [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}"])
+
+    def test_codeql_default_setup_requires_confirmation_and_verifies_async(self):
+        for flag in ("codeql-unconfigured", "async-codeql"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Confirm no advanced workflows", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        output = self.call_script("verify", expected=1)
+        self.assertIn("Enable CodeQL default setup", output)
+        output = self.call_script("initialize", "--apply", "--confirm-no-advanced-codeql")
+        self.assertIn("Confirmed read-back for codeql", output)
+        self.call_script("verify", "--confirm-manual-review")
+        self.assertEqual(self.writes(), [*EXPECTED_WRITES, f"PATCH {CODEQL}"])
+
+    def test_existing_codeql_analysis_blocks_default_setup(self):
+        for flag in ("codeql-unconfigured", "advanced-codeql"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply", "--confirm-no-advanced-codeql")
+        self.assertIn("Preserve advanced CodeQL setup", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_merge_disabled_all_methods_is_preserved(self):
+        (self.state / "merge.json").write_text(json.dumps(dict.fromkeys(MERGE, False)))
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("All merge methods are disabled", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_verifier_detects_merge_settings_drift(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "merge.json").write_text(json.dumps({**MERGE, "allow_auto_merge": True}))
+        output = self.call_script("verify", expected=1)
+        self.assertIn("Allow squash only and disable auto-merge", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_verification_fails_on_ruleset_mismatch_and_apply_preserves_it(self):
+        self.call_script("initialize", "--apply")
+        primary = self.state / "1.json"
+        ruleset = json.loads(primary.read_text())
+        ruleset["rules"].append({"type": "required_signatures"})
+        primary.write_text(json.dumps(ruleset))
+        for script, flags in (("verify", ()), ("initialize", ("--apply",))):
+            output = self.call_script(script, *flags, expected=1)
+            self.assertIn("Protect-Main-Branch differs from the approved policy", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        self.assertEqual(json.loads(primary.read_text()), ruleset)
+
+    def test_full_verification_requires_owner_manual_review(self):
+        self.call_script("initialize", "--apply")
+        output = self.call_script("verify", expected=2)
+        self.assertIn("Manual verification required", output)
+        output = self.call_script("verify", "--confirm-manual-review")
+        self.assertIn("Verified repository security policy.", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_unreadable_security_controls_remain_incomplete_after_confirmation(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "unsupported").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("Unverified or unsupported: secret_scanning", output)
+        self.assertIn("Unverified or unsupported: CodeQL default setup", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_unreadable_sha_pinning_is_incomplete(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "sha-unreadable").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("full SHA pinning is unreadable", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_missing_required_check_is_failure(self):
+        (self.state / "no-check").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=1)
+        self.assertIn("Required baseline check did not succeed", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_forbidden_check_endpoint_is_incomplete(self):
+        (self.state / "checks-forbidden").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("is unavailable (HTTP 403)", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_extra_bypass_actor_is_failure_even_with_missing_manual_review(self):
+        self.call_script("initialize", "--apply")
+        owner_ruleset = self.state / "2.json"
+        rules = json.loads(owner_ruleset.read_text())
+        rules["bypass_actors"].append({"actor_id": 1000, "actor_type": "User", "bypass_mode": "always"})
+        owner_ruleset.write_text(json.dumps(rules))
+        output = self.call_script("verify", expected=1)
+        self.assertIn("unexpected bypass actors or bypass modes", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_missing_required_status_rule_is_failure(self):
+        self.call_script("initialize", "--apply")
+        primary = self.state / "1.json"
+        ruleset = json.loads(primary.read_text())
+        ruleset["rules"] = [rule for rule in ruleset["rules"] if rule["type"] != "required_status_checks"]
+        primary.write_text(json.dumps(ruleset))
+        output = self.call_script("verify", expected=1)
+        self.assertIn("Protect-Main-Branch differs from the approved policy", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_identity_changes_after_plan_prevent_first_write(self):
+        (self.state / "identity-changes-before-first-write").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("authorized individual owner", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_identity_changes_after_readback_prevent_next_write(self):
+        (self.state / "identity-changes-before-second-write").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("Confirmed read-back for actions", output)
+        self.assertIn("authorized individual owner", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
+
+    def test_unreadable_bypass_list_is_incomplete(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "hidden-bypass").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("bypass list is unreadable", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+
+if __name__ == "__main__":
+    unittest.main()
