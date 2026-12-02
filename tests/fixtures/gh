@@ -7,6 +7,13 @@ import sys
 from pathlib import Path
 
 REPO = "repos/octocat/example"
+MERGE = {
+    "allow_squash_merge": True, "allow_merge_commit": False,
+    "allow_rebase_merge": False, "allow_auto_merge": False,
+}
+DEPENDABOT_ALERTS = f"{REPO}/vulnerability-alerts"
+DEPENDABOT_UPDATES = f"{REPO}/automated-security-fixes"
+CODEQL = f"{REPO}/code-scanning/default-setup"
 ACTIONS = f"{REPO}/actions/permissions"
 SHA = "a" * 40
 SCANNING = ("secret_scanning", "secret_scanning_push_protection")
@@ -29,6 +36,8 @@ def read_response(state, route):
             "default_branch": "main",
             "owner": {"login": "octocat", "id": 999, "type": "User"},
         }
+        merge = state / "merge.json"
+        response.update(json.loads(merge.read_text()) if merge.exists() else MERGE)
         if not (state / "unsupported").exists():
             response["security_and_analysis"] = {
                 feature: {"status": "enabled" if (state / feature).exists() else "disabled"}
@@ -79,12 +88,33 @@ def read_response(state, route):
         if (state / "read-failure").exists():
             sys.exit("mock API failure with synthetic-secret")
         return {"enabled": (state / "reporting").exists()}
-    if route == f"{REPO}/vulnerability-alerts":
-        if (state / "unsupported").exists():
+    if route == DEPENDABOT_ALERTS:
+        if (state / "unsupported").exists() or (state / "alerts-disabled").exists():
             print("HTTP/2.0 404 Not Found")
             sys.exit(1)
         print("HTTP/2.0 204 No Content\n")
         sys.exit(0)
+    if route == DEPENDABOT_UPDATES:
+        if (state / "unsupported").exists() or (state / "updates-unreadable").exists():
+            sys.exit(1)
+        return {
+            "enabled": not (state / "updates-disabled").exists(),
+            "paused": (state / "updates-paused").exists(),
+        }
+    if route == CODEQL:
+        if (state / "unsupported").exists():
+            sys.exit(1)
+        configuring = state / "codeql-configuring"
+        if configuring.exists():
+            configuring.unlink()
+            return {"state": "not-configured"}
+        return {
+            "state": "not-configured" if (state / "codeql-unconfigured").exists() else "configured",
+            "languages": ["actions", "python"],
+            "query_suite": "extended",
+        }
+    if route == f"{REPO}/code-scanning/analyses":
+        return [{"tool": {"name": "CodeQL"}}] if (state / "advanced-codeql").exists() else []
     if route == f"{REPO}/rulesets":
         # Put the managed rulesets on the second page.
         print("[]")
@@ -139,6 +169,22 @@ def write_response(state, method, route, payload):
     elif (method, route) == ("PUT", f"{REPO}/private-vulnerability-reporting"):
         assert payload is None
         (state / "reporting").touch()
+    elif (method, route) == ("PUT", DEPENDABOT_ALERTS):
+        assert payload is None
+        if not (state / "discard-alerts").exists():
+            (state / "alerts-disabled").unlink()
+    elif (method, route) == ("PUT", DEPENDABOT_UPDATES):
+        assert payload is None and not (state / "alerts-disabled").exists()
+        (state / "updates-disabled").unlink(missing_ok=True)
+        (state / "updates-paused").unlink(missing_ok=True)
+    elif (method, route) == ("PATCH", CODEQL):
+        assert payload == {"state": "configured"}
+        if (state / "async-codeql").exists():
+            (state / "codeql-configuring").touch()
+        (state / "codeql-unconfigured").unlink()
+    elif (method, route) == ("PATCH", REPO) and "security_and_analysis" not in payload:
+        assert payload == MERGE
+        (state / "merge.json").write_text(json.dumps(payload))
     elif (method, route) == ("PATCH", REPO):
         features = payload["security_and_analysis"]
         assert len(features) == 1
@@ -178,6 +224,10 @@ def main():
             assert "--paginate" in args
         if route.endswith("/rulesets"):
             assert "includes_parents=true" in endpoint
+        if route == DEPENDABOT_ALERTS:
+            assert "--include" in args
+        if route.endswith("/code-scanning/analyses"):
+            assert "tool_name=CodeQL" in endpoint
         print(json.dumps(read_response(state, route)))
     else:
         payload = json.load(sys.stdin) if "--input" in args else None

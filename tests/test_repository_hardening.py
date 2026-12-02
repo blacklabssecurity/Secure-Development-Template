@@ -11,6 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "octocat/example"
 API_REPO = f"repos/{REPO}"
+MERGE = {
+    "allow_squash_merge": True, "allow_merge_commit": False,
+    "allow_rebase_merge": False, "allow_auto_merge": False,
+}
+DEPENDABOT_ALERTS = f"{API_REPO}/vulnerability-alerts"
+DEPENDABOT_UPDATES = f"{API_REPO}/automated-security-fixes"
+CODEQL = f"{API_REPO}/code-scanning/default-setup"
 ACTIONS = f"{API_REPO}/actions/permissions"
 EXPECTED_WRITES = [
     f"PUT {ACTIONS}/workflow",
@@ -119,7 +126,10 @@ class RepositoryHardeningTests(unittest.TestCase):
     def test_unsupported_optional_settings_are_reported_and_skipped(self):
         (self.state / "unsupported").touch()
         output = self.call_script("initialize", "--apply")
-        for feature in ("secret_scanning", "secret_scanning_push_protection", "Dependabot vulnerability alerts"):
+        for feature in (
+            "secret_scanning", "secret_scanning_push_protection",
+            "Dependabot vulnerability alerts", "Dependabot security updates", "CodeQL default setup",
+        ):
             self.assertIn(f"Unverified or unsupported: {feature}.", output)
         self.assertEqual(self.writes(), [write for write in EXPECTED_WRITES if not write.startswith("PATCH ")])
 
@@ -173,6 +183,77 @@ class RepositoryHardeningTests(unittest.TestCase):
         self.set_actions("approval", {"approval_policy": "first_time_contributors"})
         output = self.call_script("verify", succeeds=False)
         self.assertIn("Require maintainer approval for all external contributors", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_dependabot_alerts_then_updates_and_squash_only_merge(self):
+        for flag in ("alerts-disabled", "updates-disabled"):
+            (self.state / flag).touch()
+        merge = self.state / "merge.json"
+        merge.write_text(json.dumps({key: not value for key, value in MERGE.items()}))
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Confirmed read-back for dependabot_alerts", output)
+        self.assertIn("Confirmed read-back for dependabot_updates", output)
+        self.assertIn("Confirmed read-back for merge", output)
+        self.assertEqual(json.loads(merge.read_text()), MERGE)
+        expected = [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}", f"PUT {DEPENDABOT_UPDATES}",
+                    f"PATCH {API_REPO}", *EXPECTED_WRITES[-2:]]
+        self.call_script("verify")
+        self.call_script("initialize", "--apply")
+        self.assertEqual(self.writes(), expected)
+
+    def test_dependabot_paused_updates_are_reported_for_manual_review(self):
+        (self.state / "updates-paused").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Dependabot security updates are enabled but paused", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        self.assertIn("Dependabot security updates are enabled but paused", self.call_script("verify"))
+
+    def test_ambiguous_dependabot_404_is_manual(self):
+        (self.state / "alerts-disabled").touch()
+        (self.state / "updates-unreadable").touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Unverified or unsupported: Dependabot vulnerability alerts", output)
+        self.assertIn("Unverified or unsupported: Dependabot security updates", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_dependabot_alerts_failed_readback_blocks_updates(self):
+        for flag in ("alerts-disabled", "updates-disabled", "discard-alerts"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply", succeeds=False)
+        self.assertIn("Dependabot alerts read-back did not confirm", output)
+        self.assertEqual(self.writes(), [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}"])
+
+    def test_codeql_default_setup_requires_confirmation_and_verifies_async(self):
+        for flag in ("codeql-unconfigured", "async-codeql"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply")
+        self.assertIn("Confirm no advanced workflows", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+        output = self.call_script("verify", succeeds=False)
+        self.assertIn("Enable CodeQL default setup", output)
+        output = self.call_script("initialize", "--apply", "--confirm-no-advanced-codeql")
+        self.assertIn("Confirmed read-back for codeql", output)
+        self.call_script("verify")
+        self.assertEqual(self.writes(), [*EXPECTED_WRITES, f"PATCH {CODEQL}"])
+
+    def test_existing_codeql_analysis_blocks_default_setup(self):
+        for flag in ("codeql-unconfigured", "advanced-codeql"):
+            (self.state / flag).touch()
+        output = self.call_script("initialize", "--apply", "--confirm-no-advanced-codeql")
+        self.assertIn("Preserve advanced CodeQL setup", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_merge_disabled_all_methods_is_preserved(self):
+        (self.state / "merge.json").write_text(json.dumps(dict.fromkeys(MERGE, False)))
+        output = self.call_script("initialize", "--apply", succeeds=False)
+        self.assertIn("All merge methods are disabled", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_verifier_detects_merge_settings_drift(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "merge.json").write_text(json.dumps({**MERGE, "allow_auto_merge": True}))
+        output = self.call_script("verify", succeeds=False)
+        self.assertIn("Allow squash only and disable auto-merge", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
 
     def test_verification_fails_on_ruleset_mismatch_and_apply_preserves_it(self):

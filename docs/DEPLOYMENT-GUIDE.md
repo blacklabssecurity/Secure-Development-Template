@@ -9,6 +9,8 @@ and verify the destination's GitHub settings separately.
 - Use Bash, GitHub CLI (`gh`), and `jq` from an owner-controlled workstation.
   Authenticate `gh` as the authorized individual with repository administration
   access. Apply requires administration write access for the managed endpoints.
+  GitHub also requires Contents read and write permissions to expose repository
+  merge settings and appropriate access to read and manage code scanning.
   Keep credentials in the owner's approved credential store.
 - For a personal repository, run as the repository owner. For an
   organization-owned repository, the organization must designate an individual
@@ -78,9 +80,37 @@ therefore require two writes. If the second read or write fails, inspect the
 result as the owner before retrying.
 
 The scripts also manage default Actions token permissions, Actions PR
-approvals, private vulnerability reporting, and scanning settings whose state
-the API exposes. The source repository settings in the manifest are reference
-data for the owner. [GitHub Actions REST documentation](https://docs.github.com/en/rest/actions/permissions)
+approvals, private vulnerability reporting, and secret scanning and push
+protection when their state is readable. Repository merge settings allow squash
+only, with merge commits, rebase, and auto-merge disabled. If all merge methods
+are already disabled, owner review is required to preserve that restriction.
+The source repository settings in the manifest are reference data for the owner.
+
+### Dependabot and CodeQL
+
+The scripts enable Dependabot alerts and the dependency graph when GitHub reports
+alerts disabled and the security updates endpoint is readable. They enable
+security updates after confirming alerts are enabled. If GitHub returns an
+ambiguous status or reports that updates are paused, review the repository's
+Dependabot settings. Review version updates and dependency coverage separately.
+
+The scripts verify an existing CodeQL default setup without changing languages,
+runners, or query options. GitHub default setup can override advanced workflows
+and block CodeQL uploads. Before enabling it on a repository, the owner must
+confirm in GitHub Settings that no advanced workflows, inherited configuration,
+or external uploads need to be preserved. When confirmed, add
+`--confirm-no-advanced-codeql` to the initialization dry run and to any
+subsequent apply for that destination. The scripts skip enablement when they
+find existing CodeQL analyses or cannot read analysis history. If GitHub
+accepts configuration asynchronously, the initializer checks the state for a
+bounded period. If it remains unconfirmed, inspect the GitHub run and rerun the
+verifier before retrying.
+
+Review product entitlement, dependency coverage, secret scanning options, and
+effective CodeQL coverage in GitHub Settings. The manifest records these manual
+controls. [GitHub repository REST documentation](https://docs.github.com/en/rest/repos/repos)
+and [GitHub code scanning REST documentation](https://docs.github.com/en/rest/code-scanning/code-scanning)
+describe the supported settings.
 
 If a required read fails, a managed ruleset differs, or read-back is
 inconclusive, stop and review the destination as the owner. A failed run can
@@ -96,7 +126,7 @@ leave existing rulesets in place.
 | Default branch and merge policy | Inspect the resolved branch, both rulesets and their bypass lists, inherited rulesets, and legacy branch protection. Preserve existing protections. Review the effective squash-only policy for the protected branch. |
 | CODEOWNERS and access | Update CODEOWNERS for the destination through the normal review process. Verify the owner is eligible and the development account and integration have development-branch and PR access without admin or bypass. |
 | GitHub Actions | Review workflow compatibility with the enforced policy and verify check execution on actual pull requests. Inspect organization or enterprise restrictions and private fork workflow settings where applicable. |
-| Security features | Review Dependabot alerts, security updates and dependency graph, private vulnerability reporting, secret scanning, and push protection. Use an owner session to resolve any unsupported or unreadable status. Record unavailable features and obtain owner review for any exception. |
+| Security features | Review entitlement and inherited policy, Dependabot alerts, paused or unsupported security updates, dependency graph, CodeQL coverage, private vulnerability reporting, secret scanning options, and push protection. Use an owner session to resolve any unsupported or unreadable status. Record unavailable features and obtain owner review for any exception. |
 | Effective enforcement | In an authorized disposable repository with equivalent settings, confirm the development identity can publish a development branch and open a PR but cannot update, force-push, delete, or merge the protected branch. Confirm a failed or missing required check or an unresolved required conversation blocks merging and that the separate owner can merge a compliant PR. |
 
 Record the destination, configuration revision, verified controls, manual test

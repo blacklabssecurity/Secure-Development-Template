@@ -8,7 +8,7 @@ security_error() {
 security_usage() {
     printf 'Usage: %s --repo OWNER/REPO [--owner LOGIN]' "${0##*/}"
     if [[ $mode == initialize ]]; then
-        printf ' [--dry-run | --apply]\n'
+        printf ' [--dry-run | --apply] [--confirm-no-advanced-codeql]\n'
         printf 'Defaults to a read-only plan. Apply requires the authorized owner session.\n'
     else
         printf '\nVerifies the repository with read-only GitHub API calls.\n'
@@ -17,7 +17,8 @@ security_usage() {
 }
 
 # REST references: docs.github.com/rest/repos/repos (security settings),
-# /rest/actions/permissions, /rest/repos/rules, and /rest/checks/runs.
+# /rest/actions/permissions, /rest/code-scanning/code-scanning,
+# /rest/repos/rules, and /rest/checks/runs.
 # Keep gh diagnostics (including debug HTTP traffic) out of script output.
 security_api() {
     GH_DEBUG= GH_PROMPT_DISABLED=1 gh api --hostname github.com \
@@ -93,12 +94,16 @@ security_load_policy() {
             and .artifact_and_log_retention_max_days == 90
             and .fork_pr_contributor_approval == "all_external_contributors")
         and .documented_policy.private_vulnerability_reporting == true
+        and .documented_policy.merge ==
+            {allow_squash_merge:true,allow_merge_commit:false,allow_rebase_merge:false,allow_auto_merge:false}
         and (.documented_policy.enable_where_supported | sort) ==
-            ["dependabot_alerts", "dependency_analysis", "secret_scanning", "secret_scanning_push_protection"]
+            ["codeql_default_setup", "dependabot_alerts", "dependabot_security_updates",
+             "dependency_analysis", "secret_scanning", "secret_scanning_push_protection"]
         and (.verified_repository_files.baseline_workflow.required_check | type == "string" and length > 0)
         and (.deployment.owner_actor_resolution.token | type == "string" and length > 0)
     ' "$config"
     actions_policy=$(jq -c .documented_policy.actions "$config")
+    merge_policy=$(jq -c .documented_policy.merge "$config")
     check_name=$(jq -r .verified_repository_files.baseline_workflow.required_check "$config")
     token=$(jq -r .deployment.owner_actor_resolution.token "$config")
     primary=$(jq -ce . "$root/rulesets/protect-main-branch.json")
@@ -278,8 +283,95 @@ security_inspect_actions() {
     fi
 }
 
+security_inspect_dependabot() {
+    local alerts alerts_status='' updates='' updates_readable=false
+    # gh returns nonzero for 404 but --include retains the documented HTTP status.
+    alerts=$(security_api --method GET "$endpoint/vulnerability-alerts" --include) || :
+    if [[ $alerts =~ ^HTTP/[^[:space:]]+[[:space:]]+([0-9]{3})([[:space:]]|$) ]]; then
+        alerts_status=${BASH_REMATCH[1]}
+    fi
+    if updates=$(security_api --method GET "$endpoint/automated-security-fixes"); then
+        security_json '(.enabled | type == "boolean") and (.paused | type == "boolean")' <<<"$updates"
+        updates_readable=true
+    fi
+
+    case $alerts_status in
+        204) printf 'Verified Dependabot vulnerability alerts.\n' ;;
+        404)
+            if [[ $updates_readable == true ]]; then
+                security_plan dependabot_alerts 'Enable Dependabot alerts and the dependency graph'
+            else
+                printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n'
+            fi
+            ;;
+        *) printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n' ;;
+    esac
+    if [[ $previous == dependabot_alerts && $alerts_status != 204 ]]; then
+        security_error 'Dependabot alerts read-back did not confirm enablement.'
+    fi
+
+    if [[ $updates_readable != true ]]; then
+        printf 'Unverified or unsupported: Dependabot security updates. Owner review required.\n'
+    elif jq -e '.enabled' <<<"$updates" >/dev/null; then
+        if jq -e '.paused' <<<"$updates" >/dev/null; then
+            printf 'Manual review required: Dependabot security updates are enabled but paused.\n'
+        else
+            printf 'Verified Dependabot security updates.\n'
+        fi
+        return
+    elif [[ $alerts_status == 204 ]]; then
+        security_plan dependabot_updates 'Enable Dependabot security updates'
+    else
+        printf 'Dependabot security updates require enabled alerts. Review any unreadable alerts setting.\n'
+    fi
+    if [[ $previous == dependabot_updates ]]; then
+        security_error 'Dependabot security updates read-back did not confirm enablement.'
+    fi
+}
+
+security_inspect_codeql() {
+    local setup analyses
+    if ! setup=$(security_api --method GET "$codeql_endpoint"); then
+        if [[ $previous == codeql ]]; then security_error 'CodeQL read-back is unavailable.'; fi
+        printf 'Unverified or unsupported: CodeQL default setup. Owner review required.\n'
+        return
+    fi
+    security_json '.state == "configured" or .state == "not-configured"' <<<"$setup"
+    if jq -e '.state == "configured"' <<<"$setup" >/dev/null; then
+        printf 'Verified CodeQL default setup. Review successful analyses and coverage separately.\n'
+        return
+    fi
+    if [[ $previous == codeql ]]; then security_error 'CodeQL read-back did not confirm default setup.'; fi
+    if ! analyses=$(security_api --method GET "$endpoint/code-scanning/analyses?tool_name=CodeQL&per_page=1"); then
+        printf 'Unverified: CodeQL analysis history. Owner review required before enabling default setup.\n'
+        return
+    fi
+    security_json 'type == "array"' <<<"$analyses"
+    if jq -e 'length > 0' <<<"$analyses" >/dev/null; then
+        printf 'Manual review required: existing CodeQL analysis history. Preserve advanced CodeQL setup.\n'
+    elif [[ $mode == verify || $confirm_no_advanced_codeql == true ]]; then
+        security_plan codeql 'Enable CodeQL default setup'
+    else
+        printf 'Manual review required: CodeQL default setup. Confirm no advanced workflows, inherited setup or external uploads before using --confirm-no-advanced-codeql.\n'
+    fi
+}
+
+security_inspect_merge() {
+    jq -e --argjson desired "$merge_policy" '
+        . as $live | all($desired | keys[]; $live[.] | type == "boolean")
+    ' <<<"$repo_state" >/dev/null ||
+        security_error 'Repository merge settings are unreadable. Check Contents and Administration permissions.'
+    jq -e '.allow_squash_merge or .allow_merge_commit or .allow_rebase_merge' <<<"$repo_state" >/dev/null ||
+        security_error 'All merge methods are disabled. Owner review required before enabling squash.'
+    if jq -e --argjson desired "$merge_policy" 'contains($desired)' <<<"$repo_state" >/dev/null; then
+        printf 'Verified squash-only repository merge settings and disabled auto-merge.\n'
+    else
+        security_plan merge 'Allow squash only and disable auto-merge'
+    fi
+}
+
 security_inspect() {
-    local actions reporting alerts status feature
+    local actions reporting status feature
     pending=()
     actions=$(security_read "$endpoint/actions/permissions/workflow")
     security_json '
@@ -310,14 +402,10 @@ security_inspect() {
             *) printf 'Unverified or unsupported: %s. Owner review required.\n' "$feature" ;;
         esac
     done
-    # A 404 can also conceal missing access or feature availability.
-    if alerts=$(security_api --method GET --include "$endpoint/vulnerability-alerts") &&
-        [[ $alerts =~ ^HTTP/[^[:space:]]+[[:space:]]+204([[:space:]]|$) ]]; then
-        printf 'Verified Dependabot vulnerability alerts.\n'
-    else
-        printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n'
-    fi
-    printf 'Manual verification required: dependency analysis, legacy protection, workflow compatibility, CODEOWNERS eligibility, and effective access and merge enforcement.\n'
+    security_inspect_dependabot
+    security_inspect_codeql
+    security_inspect_merge
+    printf 'Manual verification required: security product entitlement and inherited configuration, dependency coverage, secret scanning options, legacy protection, workflow compatibility, CODEOWNERS eligibility, and effective access and merge enforcement.\n'
     printf 'Source repository settings in the manifest are reference values.\n'
 
     rulesets=$(security_read "$endpoint/rulesets?includes_parents=true&per_page=100" --paginate)
@@ -354,12 +442,11 @@ security_apply() {
             method=PUT path="$actions_endpoint/fork-pr-contributor-approval"
             payload=$(jq -c '{approval_policy:.fork_pr_contributor_approval}' <<<"$actions_policy")
             ;;
-        reporting)
-            method=PUT path="$endpoint/private-vulnerability-reporting"
-            security_api --method "$method" "$path" >/dev/null ||
-                security_error "Enable request failed for $path. Inspect current state before retrying."
-            return
-            ;;
+        reporting) method=PUT path="$endpoint/private-vulnerability-reporting" payload='' ;;
+        dependabot_alerts) method=PUT path="$endpoint/vulnerability-alerts" payload='' ;;
+        dependabot_updates) method=PUT path="$endpoint/automated-security-fixes" payload='' ;;
+        merge) method=PATCH path=$endpoint payload=$merge_policy ;;
+        codeql) method=PATCH path=$codeql_endpoint payload='{"state":"configured"}' ;;
         secret_scanning|secret_scanning_push_protection)
             method=PATCH path=$endpoint feature=$operation
             payload=$(jq -cn --arg feature "$feature" '{security_and_analysis:{($feature):{status:"enabled"}}}')
@@ -368,8 +455,21 @@ security_apply() {
         secondary) method=POST path="$endpoint/rulesets" payload=$secondary ;;
         *) security_error 'Unknown planned change.' ;;
     esac
-    security_api --method "$method" "$path" --input - <<<"$payload" >/dev/null ||
+    local -a request=(--method "$method" "$path")
+    if [[ -n $payload ]]; then request+=(--input -); fi
+    security_api "${request[@]}" <<<"$payload" >/dev/null ||
         security_error "$method $path failed or is unsupported. Inspect current state before retrying."
+    if [[ $operation == codeql ]]; then
+        # GitHub can accept default setup asynchronously.
+        local attempt setup
+        for attempt in 1 2 3 4 5; do
+            setup=$(security_read "$codeql_endpoint")
+            security_json '.state == "configured" or .state == "not-configured"' <<<"$setup"
+            if jq -e '.state == "configured"' <<<"$setup" >/dev/null; then return; fi
+            if [[ $attempt != 5 ]]; then sleep 2; fi
+        done
+        security_error 'CodeQL setup is not confirmed yet. Inspect GitHub and rerun verification before retrying apply.'
+    fi
 }
 
 repository_security_main() {
@@ -381,12 +481,18 @@ repository_security_main() {
     local actions_endpoint actions_policy permissions_payload selected_payload visibility
     local actions_from_all applied_actions_from_all=false applied_actions_payload='' applied_actions_mode=''
     local selected_before_permissions applied_selected_before_permissions=''
+    local codeql_endpoint merge_policy confirm_no_advanced_codeql=false
     local -a pending
     shift
     while (($#)); do
         case $1 in
             --repo) [[ $# -ge 2 && -z $target ]] || security_error 'Specify one --repo OWNER/REPO.'; target=$2; shift ;;
             --owner) [[ $# -ge 2 && -z $requested_owner && -n $2 ]] || security_error 'Specify one --owner LOGIN.'; requested_owner=$2; shift ;;
+            --confirm-no-advanced-codeql)
+                [[ $mode == initialize && $confirm_no_advanced_codeql == false ]] ||
+                    security_error 'Conflicting or unsupported CodeQL confirmation.'
+                confirm_no_advanced_codeql=true
+                ;;
             --dry-run|--apply)
                 [[ $mode == initialize && -z $flag ]] || security_error 'Conflicting or unsupported execution mode.'
                 flag=$1
@@ -406,6 +512,7 @@ repository_security_main() {
     endpoint="repos/$target"
     security_verify_owner
     actions_endpoint="$endpoint/actions/permissions"
+    codeql_endpoint="$endpoint/code-scanning/default-setup"
     visibility=$(jq -er '.visibility | select(. == "public" or . == "private" or . == "internal")' <<<"$repo_state") ||
         security_error 'Repository visibility is unreadable.'
     initial_identity=$owner_id initial_repository_id=$repository_id initial_branch=$default_branch
@@ -431,7 +538,7 @@ repository_security_main() {
         fi
         if [[ $mode == verify ]]; then security_error 'Managed settings differ from the approved baseline.'; fi
         if [[ $apply == false ]]; then printf 'Dry run complete.\n'; return; fi
-        (( completed < 10 )) || security_error 'Repository settings changed during deployment. Review before retrying.'
+        (( completed < 14 )) || security_error 'Repository settings changed during deployment. Review before retrying.'
         previous=${pending[0]}
         if [[ $previous == primary || $previous == secondary ]]; then
             security_check_baseline

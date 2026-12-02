@@ -69,8 +69,24 @@
       "secret_scanning",
       "secret_scanning_push_protection",
       "dependabot_alerts",
-      "dependency_analysis"
-    ]
+      "dependency_analysis",
+      "dependabot_security_updates",
+      "codeql_default_setup"
+    ],
+    "merge": {
+      "allow_squash_merge": true,
+      "allow_merge_commit": false,
+      "allow_rebase_merge": false,
+      "allow_auto_merge": false
+    },
+    "advanced_security_owner_review": {
+      "product_entitlement_and_configuration": "Verify applicable GitHub Advanced Security, GitHub Code Security and GitHub Secret Protection entitlements and inherited configurations. Licensing and organization configuration changes require separate owner review.",
+      "dependency_graph": "Verify dependency analysis coverage in GitHub Settings. The alerts enable endpoint enables the dependency graph, and the graph has no standalone repository setting in this script.",
+      "dependabot_version_updates": "Review the repository Dependabot configuration and covered ecosystems separately from security updates.",
+      "codeql_advanced_setup": "Preserve existing advanced CodeQL workflows, organization configurations, and external CodeQL uploads. Owner confirmation is required before enabling default setup on an unconfigured repository.",
+      "codeql_effective_coverage": "Confirm successful analyses, expected languages and query coverage, and any required code scanning merge protection.",
+      "secret_scanning_options": "Review non-provider and custom patterns, validity checks, push protection bypass and delegated review settings where applicable. Preserve stricter existing policy."
+    }
   },
   "unreadable_live_settings": {
     "ruleset_bypass_actors": "Both ruleset responses omitted bypass_actors. The API reported current_user_can_bypass=never for the development connection on both.",
