@@ -5,13 +5,27 @@ security_error() {
     exit 1
 }
 
+security_incomplete() {
+    incomplete=true
+    printf 'Incomplete: %s\n' "$*" >&2
+}
+
+security_unreadable() {
+    if [[ $mode == verify ]]; then
+        printf 'Incomplete: %s\n' "$*" >&2
+        exit 2
+    fi
+    security_error "$*"
+}
+
 security_usage() {
     printf 'Usage: %s --repo OWNER/REPO [--owner LOGIN]' "${0##*/}"
     if [[ $mode == initialize ]]; then
         printf ' [--dry-run | --apply] [--confirm-no-advanced-codeql]\n'
         printf 'Defaults to a read-only plan. Apply requires the authorized owner session.\n'
     else
-        printf '\nVerifies the repository with read-only GitHub API calls.\n'
+        printf ' [--confirm-manual-review]\n'
+        printf 'Read-only verification exits 0 for verified, 1 for failure or drift, and 2 for incomplete.\n'
     fi
     printf 'Requires gh and jq. Organization repositories require an explicitly authorized --owner.\n'
 }
@@ -20,17 +34,28 @@ security_usage() {
 # /rest/actions/permissions, /rest/code-scanning/code-scanning,
 # /rest/repos/rules, and /rest/checks/runs.
 # Keep gh diagnostics (including debug HTTP traffic) out of script output.
-security_api() {
+security_cli() {
     GH_DEBUG= GH_PROMPT_DISABLED=1 gh api --hostname github.com \
         -H 'Accept: application/vnd.github+json' \
-        -H 'X-GitHub-Api-Version: 2022-11-28' "$@" 2>/dev/null
+        -H 'X-GitHub-Api-Version: 2022-11-28' "$@"
+}
+
+security_api() {
+    security_cli "$@" 2>/dev/null
 }
 
 security_read() {
-    local endpoint=$1
+    local endpoint=$1 response
     shift
-    security_api --method GET "$endpoint" "$@" ||
-        security_error "GET $endpoint failed or is unsupported. Check access and repository capabilities."
+    if response=$(security_cli --method GET "$endpoint" "$@" 2>&1); then
+        printf '%s\n' "$response"
+        return
+    fi
+    # Classify gh's HTTP diagnostic without printing the response or headers.
+    if [[ $response =~ \(HTTP[[:space:]](403|404)\)[[:space:]]*$ ]]; then
+        security_unreadable "GET $endpoint is unavailable (HTTP ${BASH_REMATCH[1]})."
+    fi
+    security_error "GET $endpoint failed or is unsupported. Check access and repository capabilities."
 }
 
 security_json() {
@@ -149,12 +174,31 @@ security_ruleset() {
         | .id | select(type == "number" and . > 0 and floor == .)
     ' <<<"$rulesets") || security_error "$name matches an inherited or unreadable ruleset."
     detail=$(security_read "$endpoint/rulesets/$id")
-    jq -e --argjson desired "$desired" '
-        def normalize: .rules |= sort_by(.type)
-            | .conditions.ref_name |= (.include |= sort | .exclude |= sort);
-        {name,target,enforcement,conditions,rules,bypass_actors} | normalize == ($desired | normalize)
+    local bypass_readable=false
+    if jq -e '(.bypass_actors | type == "array")' <<<"$detail" >/dev/null; then
+        bypass_readable=true
+        jq -e --argjson desired "$desired" '.bypass_actors == $desired.bypass_actors' \
+            <<<"$detail" >/dev/null ||
+            security_error "$name has unexpected bypass actors or bypass modes."
+    elif [[ $mode == verify ]]; then
+        security_incomplete "$name bypass list is unreadable. Owner review required."
+    else
+        security_unreadable "$name bypass list is unreadable. Owner review required."
+    fi
+    jq -e '
+        (.name | type == "string") and (.target | type == "string")
+        and (.enforcement | type == "string") and (.rules | type == "array")
+        and (.conditions.ref_name | (.include | type == "array") and (.exclude | type == "array"))
     ' <<<"$detail" >/dev/null ||
-        security_error "$name differs from the approved policy or its bypass list is unreadable. Owner review required."
+        security_unreadable "$name policy fields are unreadable."
+    jq -e --argjson desired "$desired" '
+        def normalize: {name,target,enforcement,conditions,rules}
+            | .rules |= sort_by(.type)
+            | .conditions.ref_name |= (.include |= sort | .exclude |= sort);
+        normalize == ($desired | normalize)
+    ' <<<"$detail" >/dev/null ||
+        security_error "$name differs from the approved policy. Owner review required."
+    if [[ $bypass_readable != true ]]; then return; fi
     printf 'Verified %s.\n' "$name"
 }
 
@@ -163,8 +207,16 @@ security_check_baseline() {
     ref=$(jq -rn --arg branch "$default_branch" '$branch | @uri')
     commit=$(security_read "$endpoint/branches/$ref")
     commit=$(jq -er '.commit.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$commit") ||
-        security_error 'Unable to verify the default-branch commit.'
+        security_unreadable 'Unable to verify the default-branch commit.'
     checks=$(security_read "$endpoint/commits/$commit/check-runs?filter=latest&per_page=100" --paginate)
+    jq -se 'length > 0 and all(.[]; .check_runs | type == "array")
+        and all(.[].check_runs[]; (.name | type == "string"))' <<<"$checks" >/dev/null ||
+        security_unreadable 'Required check information is unreadable.'
+    if jq -se --arg check "$check_name" '
+        any(.[].check_runs[]; .name == $check and (.app.id | type != "number"))
+    ' <<<"$checks" >/dev/null; then
+        security_unreadable 'Required check source is unreadable.'
+    fi
     jq -se --arg check "$check_name" --argjson app "$check_app_id" '
         any(.[].check_runs[]; .name == $check and .app.id == $app
             and .status == "completed" and .conclusion == "success")
@@ -181,13 +233,15 @@ security_plan() {
 security_inspect_actions() {
     local current allowed selected retention approval desired github_owned approval_policy retention_limit
     current=$(security_read "$actions_endpoint")
-    jq -e '.enabled == true' <<<"$current" >/dev/null ||
-        security_error 'GitHub Actions is disabled or unreadable. The required baseline check cannot be guaranteed.'
+    jq -e '.enabled | type == "boolean"' <<<"$current" >/dev/null ||
+        security_unreadable 'GitHub Actions enabled state is unreadable.'
+    jq -e '.enabled' <<<"$current" >/dev/null ||
+        security_error 'GitHub Actions is disabled. The required baseline check cannot be guaranteed.'
     jq -e '
         (.allowed_actions == "all" or .allowed_actions == "local_only" or .allowed_actions == "selected")
         and (.sha_pinning_required | type == "boolean")
     ' <<<"$current" >/dev/null ||
-        security_error 'Allowed Actions policy or full SHA pinning is unreadable or unsupported.'
+        security_unreadable 'Allowed Actions policy or full SHA pinning is unreadable or unsupported.'
     allowed=$(jq -r .allowed_actions <<<"$current")
     desired=$(jq -r .allowed_actions <<<"$actions_policy")
     permissions_payload=$(jq -c --arg desired "$desired" '
@@ -206,10 +260,10 @@ security_inspect_actions() {
     selected_before_permissions=''
     if [[ $allowed == selected ]]; then
         selected=$(security_read "$actions_endpoint/selected-actions")
-        security_json '
+        jq -e '
             (.github_owned_allowed | type == "boolean")
             and (.verified_allowed | type == "boolean")
-        ' <<<"$selected"
+        ' <<<"$selected" >/dev/null || security_unreadable 'Selected Actions settings are unreadable.'
         if [[ $previous == actions_policy && -n $applied_selected_before_permissions ]]; then
             jq -e --argjson before "$applied_selected_before_permissions" '
                 ($before.github_owned_allowed or (.github_owned_allowed | not))
@@ -230,7 +284,8 @@ security_inspect_actions() {
             {github_owned_allowed:$github, verified_allowed:false}
         ' <<<"$actions_policy")
         if [[ $visibility == public ]]; then
-            security_json '.patterns_allowed | type == "array" and all(.[]; type == "string")' <<<"$selected"
+            jq -e '.patterns_allowed | type == "array" and all(.[]; type == "string")' <<<"$selected" >/dev/null ||
+                security_unreadable 'Selected Actions allowlist is unreadable.'
             selected_payload=$(jq -c --argjson live "$selected" '
                 .patterns_allowed = [$live.patterns_allowed[] | select(test("^\\s*!"))]
             ' <<<"$selected_payload")
@@ -255,13 +310,14 @@ security_inspect_actions() {
         security_error 'Selected Actions policy changed during read-back.'
     fi
     if [[ $visibility != public ]]; then
-        printf 'External Actions allowlist patterns are unsupported for nonpublic repositories.\n'
+        security_incomplete 'External Actions allowlist patterns are unsupported for nonpublic repositories.'
     fi
     actions_from_all=false
     if [[ $allowed == all ]]; then actions_from_all=true; fi
 
     retention=$(security_read "$actions_endpoint/artifact-and-log-retention")
-    security_json '.days | type == "number" and . >= 1 and floor == .' <<<"$retention"
+    jq -e '.days | type == "number" and . >= 1 and floor == .' <<<"$retention" >/dev/null ||
+        security_unreadable 'Actions retention is unreadable.'
     retention_limit=$(jq -r .artifact_and_log_retention_max_days <<<"$actions_policy")
     if [[ $(jq -r .days <<<"$retention") -gt $retention_limit ]]; then
         security_plan actions_retention "Limit Actions artifact and log retention to $retention_limit days"
@@ -270,11 +326,11 @@ security_inspect_actions() {
     fi
 
     approval=$(security_read "$actions_endpoint/fork-pr-contributor-approval")
-    security_json '
+    jq -e '
         .approval_policy == "first_time_contributors_new_to_github"
         or .approval_policy == "first_time_contributors"
         or .approval_policy == "all_external_contributors"
-    ' <<<"$approval"
+    ' <<<"$approval" >/dev/null || security_unreadable 'Fork PR workflow approval policy is unreadable.'
     approval_policy=$(jq -r .fork_pr_contributor_approval <<<"$actions_policy")
     if [[ $(jq -r .approval_policy <<<"$approval") != "$approval_policy" ]]; then
         security_plan actions_approval 'Require maintainer approval for all external contributors’ fork PR workflows'
@@ -301,20 +357,20 @@ security_inspect_dependabot() {
             if [[ $updates_readable == true ]]; then
                 security_plan dependabot_alerts 'Enable Dependabot alerts and the dependency graph'
             else
-                printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n'
+                security_incomplete 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.'
             fi
             ;;
-        *) printf 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.\n' ;;
+        *) security_incomplete 'Unverified or unsupported: Dependabot vulnerability alerts. Owner review required.' ;;
     esac
     if [[ $previous == dependabot_alerts && $alerts_status != 204 ]]; then
         security_error 'Dependabot alerts read-back did not confirm enablement.'
     fi
 
     if [[ $updates_readable != true ]]; then
-        printf 'Unverified or unsupported: Dependabot security updates. Owner review required.\n'
+        security_incomplete 'Unverified or unsupported: Dependabot security updates. Owner review required.'
     elif jq -e '.enabled' <<<"$updates" >/dev/null; then
         if jq -e '.paused' <<<"$updates" >/dev/null; then
-            printf 'Manual review required: Dependabot security updates are enabled but paused.\n'
+            security_incomplete 'Manual review required: Dependabot security updates are enabled but paused.'
         else
             printf 'Verified Dependabot security updates.\n'
         fi
@@ -322,7 +378,7 @@ security_inspect_dependabot() {
     elif [[ $alerts_status == 204 ]]; then
         security_plan dependabot_updates 'Enable Dependabot security updates'
     else
-        printf 'Dependabot security updates require enabled alerts. Review any unreadable alerts setting.\n'
+        security_incomplete 'Dependabot security updates require enabled alerts. Review any unreadable alerts setting.'
     fi
     if [[ $previous == dependabot_updates ]]; then
         security_error 'Dependabot security updates read-back did not confirm enablement.'
@@ -333,26 +389,28 @@ security_inspect_codeql() {
     local setup analyses
     if ! setup=$(security_api --method GET "$codeql_endpoint"); then
         if [[ $previous == codeql ]]; then security_error 'CodeQL read-back is unavailable.'; fi
-        printf 'Unverified or unsupported: CodeQL default setup. Owner review required.\n'
+        security_incomplete 'Unverified or unsupported: CodeQL default setup. Owner review required.'
         return
     fi
-    security_json '.state == "configured" or .state == "not-configured"' <<<"$setup"
+    jq -e '.state == "configured" or .state == "not-configured"' <<<"$setup" >/dev/null ||
+        security_unreadable 'CodeQL default setup state is unreadable.'
     if jq -e '.state == "configured"' <<<"$setup" >/dev/null; then
         printf 'Verified CodeQL default setup. Review successful analyses and coverage separately.\n'
         return
     fi
     if [[ $previous == codeql ]]; then security_error 'CodeQL read-back did not confirm default setup.'; fi
     if ! analyses=$(security_api --method GET "$endpoint/code-scanning/analyses?tool_name=CodeQL&per_page=1"); then
-        printf 'Unverified: CodeQL analysis history. Owner review required before enabling default setup.\n'
+        security_incomplete 'Unverified: CodeQL analysis history. Owner review required before enabling default setup.'
         return
     fi
-    security_json 'type == "array"' <<<"$analyses"
+    jq -e 'type == "array"' <<<"$analyses" >/dev/null ||
+        security_unreadable 'CodeQL analysis history is unreadable.'
     if jq -e 'length > 0' <<<"$analyses" >/dev/null; then
-        printf 'Manual review required: existing CodeQL analysis history. Preserve advanced CodeQL setup.\n'
+        security_incomplete 'Manual review required: existing CodeQL analysis history. Preserve advanced CodeQL setup.'
     elif [[ $mode == verify || $confirm_no_advanced_codeql == true ]]; then
         security_plan codeql 'Enable CodeQL default setup'
     else
-        printf 'Manual review required: CodeQL default setup. Confirm no advanced workflows, inherited setup or external uploads before using --confirm-no-advanced-codeql.\n'
+        security_incomplete 'Manual review required: CodeQL default setup. Confirm no advanced workflows, inherited setup or external uploads before using --confirm-no-advanced-codeql.'
     fi
 }
 
@@ -360,9 +418,9 @@ security_inspect_merge() {
     jq -e --argjson desired "$merge_policy" '
         . as $live | all($desired | keys[]; $live[.] | type == "boolean")
     ' <<<"$repo_state" >/dev/null ||
-        security_error 'Repository merge settings are unreadable. Check Contents and Administration permissions.'
+        security_unreadable 'Repository merge settings are unreadable. Check Contents and Administration permissions.'
     jq -e '.allow_squash_merge or .allow_merge_commit or .allow_rebase_merge' <<<"$repo_state" >/dev/null ||
-        security_error 'All merge methods are disabled. Owner review required before enabling squash.'
+        security_unreadable 'All merge methods are disabled. Owner review required before enabling squash.'
     if jq -e --argjson desired "$merge_policy" 'contains($desired)' <<<"$repo_state" >/dev/null; then
         printf 'Verified squash-only repository merge settings and disabled auto-merge.\n'
     else
@@ -374,10 +432,10 @@ security_inspect() {
     local actions reporting status feature
     pending=()
     actions=$(security_read "$endpoint/actions/permissions/workflow")
-    security_json '
+    jq -e '
         (.default_workflow_permissions == "read" or .default_workflow_permissions == "write")
         and (.can_approve_pull_request_reviews | type == "boolean")
-    ' <<<"$actions"
+    ' <<<"$actions" >/dev/null || security_unreadable 'Default workflow permissions or PR approval setting is unreadable.'
     if ! jq -e '.default_workflow_permissions == "read" and .can_approve_pull_request_reviews == false' <<<"$actions" >/dev/null; then
         security_plan actions 'Set read-only default workflow permissions and disallow Actions PR approvals'
     else
@@ -387,7 +445,8 @@ security_inspect() {
     security_inspect_actions
 
     reporting=$(security_read "$endpoint/private-vulnerability-reporting")
-    security_json '.enabled | type == "boolean"' <<<"$reporting"
+    jq -e '.enabled | type == "boolean"' <<<"$reporting" >/dev/null ||
+        security_unreadable 'Private vulnerability reporting setting is unreadable.'
     if [[ $(jq -r .enabled <<<"$reporting") == false ]]; then
         security_plan reporting 'Enable private vulnerability reporting'
     else
@@ -399,13 +458,15 @@ security_inspect() {
         case $status in
             enabled) printf 'Verified %s.\n' "$feature" ;;
             disabled) security_plan "$feature" "Enable $feature" ;;
-            *) printf 'Unverified or unsupported: %s. Owner review required.\n' "$feature" ;;
+            *) security_incomplete "Unverified or unsupported: $feature. Owner review required." ;;
         esac
     done
     security_inspect_dependabot
     security_inspect_codeql
     security_inspect_merge
-    printf 'Manual verification required: security product entitlement and inherited configuration, dependency coverage, secret scanning options, legacy protection, workflow compatibility, CODEOWNERS eligibility, and effective access and merge enforcement.\n'
+    if [[ $manual_review != true ]]; then
+        security_incomplete 'Manual verification required: security product entitlement and inherited configuration, dependency coverage, secret scanning options, legacy protection, workflow compatibility, CODEOWNERS eligibility, and effective access and merge enforcement.'
+    fi
     printf 'Source repository settings in the manifest are reference values.\n'
 
     rulesets=$(security_read "$endpoint/rulesets?includes_parents=true&per_page=100" --paginate)
@@ -457,6 +518,8 @@ security_apply() {
     esac
     local -a request=(--method "$method" "$path")
     if [[ -n $payload ]]; then request+=(--input -); fi
+    # Recheck using a subshell so the reviewed plan and its read-back inputs stay intact.
+    (security_assert_target)
     security_api "${request[@]}" <<<"$payload" >/dev/null ||
         security_error "$method $path failed or is unsupported. Inspect current state before retrying."
     if [[ $operation == codeql ]]; then
@@ -472,6 +535,13 @@ security_apply() {
     fi
 }
 
+security_assert_target() {
+    security_verify_owner
+    [[ $owner_id == "$initial_identity" && $repository_id == "$initial_repository_id" &&
+        $default_branch == "$initial_branch" && $(jq -r .visibility <<<"$repo_state") == "$visibility" ]] ||
+        security_error 'Repository or owner identity changed during deployment.'
+}
+
 repository_security_main() {
     set +x
     set -euo pipefail
@@ -483,11 +553,17 @@ repository_security_main() {
     local selected_before_permissions applied_selected_before_permissions=''
     local codeql_endpoint merge_policy confirm_no_advanced_codeql=false
     local -a pending
+    local manual_review=false incomplete=false
     shift
     while (($#)); do
         case $1 in
             --repo) [[ $# -ge 2 && -z $target ]] || security_error 'Specify one --repo OWNER/REPO.'; target=$2; shift ;;
             --owner) [[ $# -ge 2 && -z $requested_owner && -n $2 ]] || security_error 'Specify one --owner LOGIN.'; requested_owner=$2; shift ;;
+            --confirm-manual-review)
+                [[ $mode == verify && $manual_review == false ]] ||
+                    security_error 'Conflicting or unsupported manual review confirmation.'
+                manual_review=true
+                ;;
             --confirm-no-advanced-codeql)
                 [[ $mode == initialize && $confirm_no_advanced_codeql == false ]] ||
                     security_error 'Conflicting or unsupported CodeQL confirmation.'
@@ -514,12 +590,13 @@ repository_security_main() {
     actions_endpoint="$endpoint/actions/permissions"
     codeql_endpoint="$endpoint/code-scanning/default-setup"
     visibility=$(jq -er '.visibility | select(. == "public" or . == "private" or . == "internal")' <<<"$repo_state") ||
-        security_error 'Repository visibility is unreadable.'
+        security_unreadable 'Repository visibility is unreadable.'
     initial_identity=$owner_id initial_repository_id=$repository_id initial_branch=$default_branch
     security_load_policy
     printf 'Target: github.com/%s (default branch %s).\n' "$target" "$default_branch"
     security_check_baseline
     while :; do
+        incomplete=false
         security_inspect
         if [[ -n $previous ]]; then
             for operation in "${pending[@]}"; do
@@ -532,11 +609,16 @@ repository_security_main() {
             fi
             printf 'Confirmed read-back for %s.\n' "$previous"
         fi
+        if [[ $mode == verify ]]; then
+            if (( ${#pending[@]} > 0 )); then security_error 'Managed settings differ from the approved baseline.'; fi
+            if [[ $incomplete == true ]]; then return 2; fi
+            printf 'Verified repository security policy.\n'
+            return 0
+        fi
         if (( ${#pending[@]} == 0 )); then
             printf 'Verified managed settings. See any owner-verification items above.\n'
             return
         fi
-        if [[ $mode == verify ]]; then security_error 'Managed settings differ from the approved baseline.'; fi
         if [[ $apply == false ]]; then printf 'Dry run complete.\n'; return; fi
         (( completed < 14 )) || security_error 'Repository settings changed during deployment. Review before retrying.'
         previous=${pending[0]}
@@ -545,10 +627,7 @@ repository_security_main() {
         fi
         security_apply "$previous"
         completed=$((completed + 1))
-        security_verify_owner
-        [[ $owner_id == "$initial_identity" && $repository_id == "$initial_repository_id" && $default_branch == "$initial_branch" &&
-            $(jq -r .visibility <<<"$repo_state") == "$visibility" ]] ||
-            security_error 'Repository or owner identity changed during deployment.'
+        security_assert_target
     done
 }
 

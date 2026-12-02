@@ -52,7 +52,7 @@ class RepositoryHardeningTests(unittest.TestCase):
         for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
             self.env.pop(name, None)
 
-    def call_script(self, script, *flags, succeeds=True):
+    def call_script(self, script, *flags, expected=0):
         run = subprocess.run(
             ["bash", str(ROOT / f"scripts/{script}-repository.sh"), "--repo", REPO, *flags],
             cwd=self.state,
@@ -62,10 +62,7 @@ class RepositoryHardeningTests(unittest.TestCase):
             timeout=30,
         )
         output = run.stdout + run.stderr
-        if succeeds:
-            self.assertEqual(run.returncode, 0, output)
-        else:
-            self.assertNotEqual(run.returncode, 0, output)
+        self.assertEqual(run.returncode, expected, output)
         return output
 
     def writes(self):
@@ -87,39 +84,39 @@ class RepositoryHardeningTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "actions-selected.json").read_text()), {
             "github_owned_allowed": True, "verified_allowed": False, "patterns_allowed": [],
         })
-        self.call_script("verify")
-        self.call_script("verify", "--apply", succeeds=False)
+        self.call_script("verify", "--confirm-manual-review")
+        self.call_script("verify", "--apply", expected=1)
         self.call_script("initialize", "--apply")
         self.assertEqual(self.writes(), EXPECTED_WRITES)
 
     def test_wrong_identity_fails_before_writes(self):
         (self.state / "wrong-identity").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn("authorized individual owner", output)
         self.assertEqual(self.writes(), [])
 
     def test_wrong_repository_response_fails_before_writes(self):
         (self.state / "wrong-repo").touch()
-        self.call_script("initialize", "--apply", succeeds=False)
+        self.call_script("initialize", "--apply", expected=1)
         self.assertEqual((self.state / "requests").read_text().splitlines(), [f"GET {API_REPO}"])
         self.assertEqual(self.writes(), [])
 
     def test_read_failure_blocks_apply_and_hides_api_diagnostics(self):
         (self.state / "read-failure").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn(f"GET {API_REPO}/private-vulnerability-reporting failed", output)
         self.assertNotIn("synthetic-secret", output)
         self.assertEqual(self.writes(), [])
 
     def test_write_failure_stops_apply(self):
         (self.state / "write-failure").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn(f"{EXPECTED_WRITES[0]} failed", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
 
     def test_unconfirmed_write_stops_apply(self):
         (self.state / "discard-write").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn("Read-back did not confirm", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
 
@@ -145,7 +142,7 @@ class RepositoryHardeningTests(unittest.TestCase):
         })
         for path in ("selected-actions", "artifact-and-log-retention"):
             self.assertNotIn(f"PUT {ACTIONS}/{path}", self.writes())
-        self.call_script("verify")
+        self.call_script("verify", "--confirm-manual-review")
 
     def test_selected_policy_preserves_github_owned_block_and_deny_patterns(self):
         self.set_actions("policy", {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": False})
@@ -158,7 +155,7 @@ class RepositoryHardeningTests(unittest.TestCase):
             "github_owned_allowed": False, "verified_allowed": False,
             "patterns_allowed": ["!actions/example@*"],
         })
-        self.call_script("verify")
+        self.call_script("verify", "--confirm-manual-review")
 
     def test_nonpublic_repository_skips_unsupported_patterns(self):
         (self.state / "private").touch()
@@ -168,20 +165,20 @@ class RepositoryHardeningTests(unittest.TestCase):
 
     def test_unreadable_actions_setting_blocks_all_writes(self):
         (self.state / "retention-unreadable").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn(f"GET {ACTIONS}/artifact-and-log-retention failed", output)
         self.assertEqual(self.writes(), [])
 
     def test_unconfirmed_selected_settings_stop_apply(self):
         (self.state / "discard-selected").touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn("Selected Actions read-back did not preserve", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES[:3])
 
     def test_verifier_rejects_actions_drift(self):
         self.call_script("initialize", "--apply")
         self.set_actions("approval", {"approval_policy": "first_time_contributors"})
-        output = self.call_script("verify", succeeds=False)
+        output = self.call_script("verify", expected=1)
         self.assertIn("Require maintainer approval for all external contributors", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
 
@@ -197,7 +194,7 @@ class RepositoryHardeningTests(unittest.TestCase):
         self.assertEqual(json.loads(merge.read_text()), MERGE)
         expected = [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}", f"PUT {DEPENDABOT_UPDATES}",
                     f"PATCH {API_REPO}", *EXPECTED_WRITES[-2:]]
-        self.call_script("verify")
+        self.call_script("verify", "--confirm-manual-review")
         self.call_script("initialize", "--apply")
         self.assertEqual(self.writes(), expected)
 
@@ -206,7 +203,8 @@ class RepositoryHardeningTests(unittest.TestCase):
         output = self.call_script("initialize", "--apply")
         self.assertIn("Dependabot security updates are enabled but paused", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
-        self.assertIn("Dependabot security updates are enabled but paused", self.call_script("verify"))
+        self.assertIn("Dependabot security updates are enabled but paused",
+                      self.call_script("verify", "--confirm-manual-review", expected=2))
 
     def test_ambiguous_dependabot_404_is_manual(self):
         (self.state / "alerts-disabled").touch()
@@ -219,7 +217,7 @@ class RepositoryHardeningTests(unittest.TestCase):
     def test_dependabot_alerts_failed_readback_blocks_updates(self):
         for flag in ("alerts-disabled", "updates-disabled", "discard-alerts"):
             (self.state / flag).touch()
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn("Dependabot alerts read-back did not confirm", output)
         self.assertEqual(self.writes(), [*EXPECTED_WRITES[:-2], f"PUT {DEPENDABOT_ALERTS}"])
 
@@ -229,11 +227,11 @@ class RepositoryHardeningTests(unittest.TestCase):
         output = self.call_script("initialize", "--apply")
         self.assertIn("Confirm no advanced workflows", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
-        output = self.call_script("verify", succeeds=False)
+        output = self.call_script("verify", expected=1)
         self.assertIn("Enable CodeQL default setup", output)
         output = self.call_script("initialize", "--apply", "--confirm-no-advanced-codeql")
         self.assertIn("Confirmed read-back for codeql", output)
-        self.call_script("verify")
+        self.call_script("verify", "--confirm-manual-review")
         self.assertEqual(self.writes(), [*EXPECTED_WRITES, f"PATCH {CODEQL}"])
 
     def test_existing_codeql_analysis_blocks_default_setup(self):
@@ -245,14 +243,14 @@ class RepositoryHardeningTests(unittest.TestCase):
 
     def test_merge_disabled_all_methods_is_preserved(self):
         (self.state / "merge.json").write_text(json.dumps(dict.fromkeys(MERGE, False)))
-        output = self.call_script("initialize", "--apply", succeeds=False)
+        output = self.call_script("initialize", "--apply", expected=1)
         self.assertIn("All merge methods are disabled", output)
         self.assertEqual(self.writes(), [])
 
     def test_verifier_detects_merge_settings_drift(self):
         self.call_script("initialize", "--apply")
         (self.state / "merge.json").write_text(json.dumps({**MERGE, "allow_auto_merge": True}))
-        output = self.call_script("verify", succeeds=False)
+        output = self.call_script("verify", expected=1)
         self.assertIn("Allow squash only and disable auto-merge", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
 
@@ -263,15 +261,83 @@ class RepositoryHardeningTests(unittest.TestCase):
         ruleset["rules"].append({"type": "required_signatures"})
         primary.write_text(json.dumps(ruleset))
         for script, flags in (("verify", ()), ("initialize", ("--apply",))):
-            output = self.call_script(script, *flags, succeeds=False)
+            output = self.call_script(script, *flags, expected=1)
             self.assertIn("Protect-Main-Branch differs from the approved policy", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
         self.assertEqual(json.loads(primary.read_text()), ruleset)
 
-    def test_unreadable_bypass_list_fails_verification(self):
+    def test_full_verification_requires_owner_manual_review(self):
+        self.call_script("initialize", "--apply")
+        output = self.call_script("verify", expected=2)
+        self.assertIn("Manual verification required", output)
+        output = self.call_script("verify", "--confirm-manual-review")
+        self.assertIn("Verified repository security policy.", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_unreadable_security_controls_remain_incomplete_after_confirmation(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "unsupported").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("Unverified or unsupported: secret_scanning", output)
+        self.assertIn("Unverified or unsupported: CodeQL default setup", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_unreadable_sha_pinning_is_incomplete(self):
+        self.call_script("initialize", "--apply")
+        (self.state / "sha-unreadable").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("full SHA pinning is unreadable", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_missing_required_check_is_failure(self):
+        (self.state / "no-check").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=1)
+        self.assertIn("Required baseline check did not succeed", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_forbidden_check_endpoint_is_incomplete(self):
+        (self.state / "checks-forbidden").touch()
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
+        self.assertIn("is unavailable (HTTP 403)", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_extra_bypass_actor_is_failure_even_with_missing_manual_review(self):
+        self.call_script("initialize", "--apply")
+        owner_ruleset = self.state / "2.json"
+        rules = json.loads(owner_ruleset.read_text())
+        rules["bypass_actors"].append({"actor_id": 1000, "actor_type": "User", "bypass_mode": "always"})
+        owner_ruleset.write_text(json.dumps(rules))
+        output = self.call_script("verify", expected=1)
+        self.assertIn("unexpected bypass actors or bypass modes", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_missing_required_status_rule_is_failure(self):
+        self.call_script("initialize", "--apply")
+        primary = self.state / "1.json"
+        ruleset = json.loads(primary.read_text())
+        ruleset["rules"] = [rule for rule in ruleset["rules"] if rule["type"] != "required_status_checks"]
+        primary.write_text(json.dumps(ruleset))
+        output = self.call_script("verify", expected=1)
+        self.assertIn("Protect-Main-Branch differs from the approved policy", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES)
+
+    def test_identity_changes_after_plan_prevent_first_write(self):
+        (self.state / "identity-changes-before-first-write").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("authorized individual owner", output)
+        self.assertEqual(self.writes(), [])
+
+    def test_identity_changes_after_readback_prevent_next_write(self):
+        (self.state / "identity-changes-before-second-write").touch()
+        output = self.call_script("initialize", "--apply", expected=1)
+        self.assertIn("Confirmed read-back for actions", output)
+        self.assertIn("authorized individual owner", output)
+        self.assertEqual(self.writes(), EXPECTED_WRITES[:1])
+
+    def test_unreadable_bypass_list_is_incomplete(self):
         self.call_script("initialize", "--apply")
         (self.state / "hidden-bypass").touch()
-        output = self.call_script("verify", succeeds=False)
+        output = self.call_script("verify", "--confirm-manual-review", expected=2)
         self.assertIn("bypass list is unreadable", output)
         self.assertEqual(self.writes(), EXPECTED_WRITES)
 

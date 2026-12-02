@@ -11,7 +11,9 @@ and verify the destination's GitHub settings separately.
   access. Apply requires administration write access for the managed endpoints.
   GitHub also requires Contents read and write permissions to expose repository
   merge settings and appropriate access to read and manage code scanning.
-  Keep credentials in the owner's approved credential store.
+  Keep credentials in the owner's approved credential store. Run a reviewed
+  revision from a trusted checkout with trusted Bash, `gh`, `jq`, and `PATH`.
+  Keep unreviewed PR code and development hooks outside that session.
 - For a personal repository, run as the repository owner. For an
   organization-owned repository, the organization must designate an individual
   with repository administration access. Add `--owner LOGIN` to every command
@@ -50,11 +52,23 @@ and replace `OWNER/REPO` with the destination repository.
    scripts/initialize-repository.sh --repo OWNER/REPO --apply
    ```
 
-3. Run the read-only verifier and review every reported item.
+3. Run the read-only verifier and review every reported item. After completing
+   the manual controls below, the owner can attest to them on the next run.
 
    ```bash
    scripts/verify-repository.sh --repo OWNER/REPO
+   scripts/verify-repository.sh --repo OWNER/REPO --confirm-manual-review
    ```
+
+   | Exit code | Meaning |
+   | --- | --- |
+   | `0` | The API checks passed and the owner confirmed the manual checks. |
+   | `1` | A failure or confirmed drift occurred. Examples include unexpected bypass actors, a missing required check, or differing policy. |
+   | `2` | Verification was incomplete. A control was unreadable or unsupported, or manual review is still required. |
+
+   Owner confirmation covers the manual checks listed below. It does not clear
+   an unreadable, unsupported, or otherwise unverified finding from the API.
+   Treat exit codes `1` and `2` as blocking deployment sign-off.
 
 The initializer creates missing active rulesets, with `Protect-Main-Branch`
 before `Owner-Only-Merge` when both are missing. The primary ruleset has an
@@ -112,12 +126,21 @@ controls. [GitHub repository REST documentation](https://docs.github.com/en/rest
 and [GitHub code scanning REST documentation](https://docs.github.com/en/rest/code-scanning/code-scanning)
 describe the supported settings.
 
-If a required read fails, a managed ruleset differs, or read-back is
-inconclusive, stop and review the destination as the owner. A failed run can
-leave earlier verified changes in place. Resolve the cause and run the dry-run
-plan again before continuing. For a stronger existing ruleset, retain its
-protections and resolve the policy difference through owner review. The scripts
-leave existing rulesets in place.
+### Partial apply and recovery
+
+Apply uses separate API writes. It rechecks the owner and destination before
+each write and reads back every change. Schedule deployment when other
+administrators and automation can avoid editing the same settings. Identity
+checks and read-back reduce risk, but GitHub does not make the sequence atomic.
+
+A timeout or error can leave earlier changes in place or leave the last
+request's outcome unknown. For example, Actions can enter selected mode before
+its allowlist is updated, or the primary ruleset can be created before the
+owner-only ruleset. Either can affect workflows or leave enforcement incomplete.
+If apply stops, inspect the current settings and required check in GitHub,
+then rerun verification and the dry-run plan before applying any remaining
+changes. Preserve stronger rules and resolve differences with the owner.
+The script does not roll back settings or delete rulesets.
 
 ## Manual controls and deployment evidence
 

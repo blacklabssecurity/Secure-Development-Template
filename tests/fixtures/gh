@@ -45,13 +45,27 @@ def read_response(state, route):
             }
         return response
     if route == "user":
-        login = "blacklabssecurity-dev" if (state / "wrong-identity").exists() else "octocat"
+        requests = (state / "requests").read_text().splitlines()
+        first_apply = (state / "identity-changes-before-first-write").exists() and any(
+            request.startswith(f"GET {REPO}/rulesets?") for request in requests
+        )
+        writes = [i for i, request in enumerate(requests) if not request.startswith("GET ")]
+        second_apply = (
+            (state / "identity-changes-before-second-write").exists()
+            and len(writes) == 1 and requests[writes[0] + 1:].count("GET user") >= 2
+        )
+        wrong = (state / "wrong-identity").exists() or first_apply or second_apply
+        login = "blacklabssecurity-dev" if wrong else "octocat"
         return {"login": login, "id": 999}
     if route == "users/octocat":
         return {"login": "octocat", "id": 999, "type": "User"}
     if route == f"{REPO}/branches/main":
         return {"commit": {"sha": SHA}}
     if route == f"{REPO}/commits/{SHA}/check-runs":
+        if (state / "no-check").exists():
+            return {"check_runs": []}
+        if (state / "checks-forbidden").exists():
+            sys.exit("gh: Resource not accessible (HTTP 403)")
         return {"check_runs": [{
             "name": "Validate Secure Development Baseline",
             "app": {"id": 15368},
@@ -59,6 +73,8 @@ def read_response(state, route):
             "conclusion": "success",
         }]}
     if route == ACTIONS:
+        if (state / "sha-unreadable").exists():
+            return {"enabled": True, "allowed_actions": "selected"}
         return actions_state(state, "policy", {
             "enabled": True, "allowed_actions": "all", "sha_pinning_required": False,
         })
