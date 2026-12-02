@@ -126,15 +126,13 @@ Where supported, selected-repository access is preferred over unrestricted acces
 
 ### 4.2 Identity Separation
 
-The repository owner and development agent should operate with distinct effective authorization wherever supported.
+Codex must use a dedicated non-admin GitHub development identity with only the access needed to publish development branches and open pull requests. Use `blacklabssecurity-dev` for this template. Verify the target repository and authenticated login before making changes. Stop and report a mismatch or an unverifiable identity.
 
-An AI development agent connected through the owner's account may have permissions that overlap with the owner's privileges.
+Keep owner credentials and owner-authorized connections outside the development environment. The owner reviews and merges from a separate owner session under the applicable branch protection requirements.
 
-Repository ownership separation must not be assumed solely because an operation is performed through Codex.
+Check the connector's effective permissions separately from the runtime network policy. A connector can perform GitHub operations through its own service even when outbound GitHub access from the development shell is blocked. Verify each GitHub write path used for the task.
 
-Technical owner-only merge enforcement must be independently validated.
-
-If effective permission separation cannot be established, the limitation must be documented and compensating controls evaluated.
+Validate effective merge restrictions in an authorized disposable sandbox. The [sandbox validation record](SECURITY-VALIDATION.md) describes the observed behavior and test limits.
 
 ### 4.3 Development Environment
 

@@ -22,6 +22,19 @@ The repository owner retains final authority over:
 
 Codex operates as an authorized development assistant.
 
+GitHub development must use a dedicated non-admin identity separate from
+the repository owner. For this template, the designated development login
+is `blacklabssecurity-dev`. Before making changes, verify the target
+repository and the authenticated identity used for GitHub operations.
+Stop if either cannot be verified or differs from the authorized target.
+
+Grant the development identity only the access required to publish
+development branches and open pull requests. Keep owner credentials,
+owner-authorized connections, administrative access, and protected-branch
+bypass privileges outside the development environment. Verify effective
+connector permissions independently of the environment's network policy.
+Final approval and protected-branch merges remain with the owner.
+
 Codex must never assume administrative authority or attempt
 to bypass repository security controls.
 
