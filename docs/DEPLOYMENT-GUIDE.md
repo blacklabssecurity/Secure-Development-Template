@@ -162,6 +162,11 @@ signing off on enforcement.
 The mock suite uses a fixture instead of the installed GitHub CLI. It exercises
 dry-run, repeated apply, target and identity checks, API failures, unsupported
 features, and read-back or verification mismatches without accessing GitHub.
+On Windows, run the suite from Git Bash with `jq` on `PATH`. Use
+`python -m unittest discover -s tests -v` if native Python is exposed as
+`python`. The launcher uses the interpreter running the suite. Each test
+checks Bash's `gh` resolution, probes the fixture, and uses an empty
+`GH_CONFIG_DIR` with inherited GitHub CLI tokens removed.
 
 ```bash
 python3 -m unittest discover -s tests -v

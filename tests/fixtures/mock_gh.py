@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Local GitHub CLI fixture. Every request is handled without networking."""
 
 import json
@@ -251,4 +250,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(newline="\n")
     main()
