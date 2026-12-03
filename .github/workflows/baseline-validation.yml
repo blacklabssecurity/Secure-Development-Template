@@ -106,7 +106,9 @@ jobs:
           command -v gh
           jq --version
           if [[ "$RUNNER_OS" == Windows ]]; then
-            [[ "$OSTYPE" == msys ]]
+            shell_name=$(uname -s)
+            printf 'Windows shell: %s\n' "$shell_name"
+            [[ "$shell_name" == MINGW*_NT-* || "$shell_name" == MSYS_NT-* ]]
             export PATH="/usr/bin:$PATH"
             python -c 'import sys; assert sys.platform == "win32"; print(sys.executable)'
             python -m unittest discover -s tests -v
