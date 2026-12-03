@@ -157,7 +157,7 @@ results, and any unresolved or unsupported settings. A successful script run
 covers the managed checks it completed. Complete the manual checks before
 signing off on enforcement.
 
-## Local validation
+## Mock tests and baseline validation
 
 The mock suite uses a fixture instead of the installed GitHub CLI. It exercises
 dry-run, repeated apply, target and identity checks, API failures, unsupported
@@ -166,7 +166,17 @@ On Windows, run the suite from Git Bash with `jq` on `PATH`. Use
 `python -m unittest discover -s tests -v` if native Python is exposed as
 `python`. The launcher uses the interpreter running the suite. Each test
 checks Bash's `gh` resolution, probes the fixture, and uses an empty
-`GH_CONFIG_DIR` with inherited GitHub CLI tokens removed.
+`GH_CONFIG_DIR` with inherited GitHub CLI tokens removed. The suite checks
+that a missing interpreter produces no request and that the harness rejects a
+fallback `gh`. When an installed `gh` is available, the suite checks its
+resolution without executing it.
+
+The Baseline Validation workflow runs the mock suite in separate Linux and
+Windows Git Bash jobs on pull requests targeting `main` and pushes to
+`main`. The Windows job checks that it is running under Git Bash with native
+Windows Python. Check both job results on the pull request to verify both
+platforms. The required **Validate Secure Development Baseline** check runs
+independently.
 
 ```bash
 python3 -m unittest discover -s tests -v

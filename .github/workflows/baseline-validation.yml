@@ -77,3 +77,39 @@ jobs:
       - name: Validate manually selected revision
         if: github.event_name == 'workflow_dispatch'
         run: bash scripts/validate-baseline.sh
+
+  hardening-mocks:
+    name: Hardening mock tests (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-24.04
+          - platform: Windows Git Bash
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run offline hardening mock tests
+        run: |
+          command -v gh
+          jq --version
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            [[ "$OSTYPE" == msys ]]
+            export PATH="/usr/bin:$PATH"
+            python -c 'import sys; assert sys.platform == "win32"; print(sys.executable)'
+            python -m unittest discover -s tests -v
+          else
+            python3 -m unittest discover -s tests -v
+          fi
