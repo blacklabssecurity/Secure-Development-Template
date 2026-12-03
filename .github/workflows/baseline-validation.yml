@@ -86,10 +86,12 @@ jobs:
         include:
           - platform: Linux
             runner: ubuntu-24.04
+            timeout: 15
           - platform: Windows Git Bash
             runner: windows-2025
+            timeout: 25
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.timeout }}
 
     defaults:
       run:
