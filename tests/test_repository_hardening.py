@@ -6,21 +6,29 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+
+from mock_process import run_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "octocat/example"
 API_REPO = f"repos/{REPO}"
 TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+TIMEOUT_ENV = "HARDENING_MOCK_TIMEOUT_SECONDS"
 # Keep Git Bash from rewriting API arguments passed to native Python.
-MOCK_LAUNCHER = """#!/bin/sh
-if [ ! -x "$MOCK_GH_PYTHON" ]; then
-    printf '%s\n' 'Mock gh Python interpreter is missing or not executable.' >&2
-    exit 127
+MOCK_LAUNCHER = """#!/bin/bash
+gh() {
+    if [[ ! -x $MOCK_GH_PYTHON ]]; then
+        printf '%s\n' 'Mock gh Python interpreter is missing or not executable.' >&2
+        return 127
+    fi
+    MSYS2_ARG_CONV_EXCL='*' "$MOCK_GH_PYTHON" -I -S "$MOCK_GH_SCRIPT" "$@"
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    gh "$@"
 fi
-export MSYS2_ARG_CONV_EXCL='*'
-exec "$MOCK_GH_PYTHON" "$MOCK_GH_SCRIPT" "$@"
 """
 # Let Bash prepend a POSIX directory to its own PATH on every invocation.
 WITH_MOCK_GH = """
@@ -32,6 +40,12 @@ resolved=$(command -v gh || :)
 if [[ $(type -t gh) != file || $resolved != "$mock" ]]; then
     printf 'Refusing to run: expected mock gh at %s, resolved %s\n' "$mock" "${resolved:-<missing>}" >&2
     exit 125
+fi
+# Keep exercising the executable in the probe. The scripts use the same launcher
+# as a Bash function, eliminating a shell process per API request.
+if [[ $1 != gh ]]; then
+    source "$mock"
+    export -f gh
 fi
 exec "$@"
 """
@@ -57,6 +71,18 @@ EXPECTED_WRITES = [
 ]
 
 
+def command_timeout(env):
+    default = "180" if sys.platform == "win32" else "30"
+    value = env.get(TIMEOUT_ENV, default)
+    try:
+        seconds = int(value)
+        if 1 <= seconds <= 600:
+            return seconds
+    except ValueError:
+        pass
+    raise ValueError(f"{TIMEOUT_ENV} must be a whole number of seconds from 1 to 600")
+
+
 class RepositoryHardeningTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="mock gh ")
@@ -71,6 +97,7 @@ class RepositoryHardeningTests(unittest.TestCase):
         config_path.mkdir()
         self.bash = shutil.which("bash")
         self.assertIsNotNone(self.bash, "Bash is required (use Git Bash on Windows)")
+        self.timeout = command_timeout(os.environ)
         self.env = self.mock_env(os.environ)
         probe = self.probe_mock(self.env)
         self.assertEqual(probe.returncode, 0, f"Mock gh probe failed:\n{probe.stdout}{probe.stderr}")
@@ -94,6 +121,7 @@ class RepositoryHardeningTests(unittest.TestCase):
             "GH_DEBUG": "api",
             "GH_PROMPT_DISABLED": "1",
         }
+
     def probe_mock(self, env):
         return self.run_with_mock(
             "gh", "api", "--hostname", "github.com", "--method", "GET", API_REPO,
@@ -104,21 +132,28 @@ class RepositoryHardeningTests(unittest.TestCase):
         return self.run_bash(WITH_MOCK_GH, *command, env=env)
 
     def run_bash(self, script, *args, env):
-        return subprocess.run(
-            [self.bash, "--noprofile", "--norc", "-c", script, "mock-gh", *args],
-            cwd=self.state,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=90 if sys.platform == "win32" else 30,
-        )
+        return run_bash(self.bash, script, args, cwd=self.state, env=env, timeout=self.timeout)
 
     def call_script(self, script, *flags, expected=0):
-        run = self.run_with_mock(
-            Path(self.bash).as_posix(), "--noprofile", "--norc",
-            (ROOT / f"scripts/{script}-repository.sh").as_posix(),
-            "--repo", REPO, *flags, env=self.env,
-        )
+        profile = os.environ.get("HARDENING_MOCK_PROFILE") == "1"
+        log = self.state / "requests"
+        previous_requests = len(log.read_bytes().splitlines()) if profile and log.exists() else 0
+        started = time.monotonic()
+        try:
+            run = self.run_with_mock(
+                Path(self.bash).as_posix(), "--noprofile", "--norc",
+                (ROOT / f"scripts/{script}-repository.sh").as_posix(),
+                "--repo", REPO, *flags, env=self.env,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(f"{script}-repository.sh exceeded the {self.timeout}s mock command timeout. "
+                      f"Adjust {TIMEOUT_ENV} for slower runners.")
+        finally:
+            if profile:
+                requests = len(log.read_bytes().splitlines()) if log.exists() else 0
+                print(f"{self._testMethodName}: {script} {' '.join(flags)} "
+                      f"in {time.monotonic() - started:.2f}s, {requests - previous_requests} mock requests",
+                      file=sys.stderr, flush=True)
         output = run.stdout + run.stderr
         self.assertEqual(run.returncode, expected, output)
         return output
@@ -158,6 +193,33 @@ class RepositoryHardeningTests(unittest.TestCase):
         self.assertEqual(probe.returncode, 127, probe.stdout + probe.stderr)
         self.assertIn("Mock gh Python interpreter is missing or not executable.", probe.stderr)
         self.assertFalse((self.state / "requests").exists())
+
+    def test_deployment_bash_imports_mock_launcher(self):
+        run = self.run_with_mock(
+            Path(self.bash).as_posix(), "--noprofile", "--norc", "-c",
+            '[[ $(type -t gh) == function ]] && GH_DEBUG= gh api --hostname github.com --method GET "$1"',
+            "mock-gh", API_REPO, env=self.env,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((self.state / "requests").read_text().splitlines(), [f"GET {API_REPO}"])
+
+    def test_mock_command_timeout_is_bounded(self):
+        self.assertEqual(command_timeout({TIMEOUT_ENV: "1"}), 1)
+        self.assertEqual(command_timeout({TIMEOUT_ENV: "600"}), 600)
+        for value in ("", "0", "-1", "601", "inf", "1.5"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, TIMEOUT_ENV):
+                command_timeout({TIMEOUT_ENV: value})
+
+    def test_mock_timeout_terminates_descendants(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_bash(
+                self.bash,
+                '( : > child-ready; sleep 8; : > child-survived ) & wait',
+                (), cwd=self.state, env=self.env, timeout=5,
+            )
+        self.assertTrue((self.state / "child-ready").exists())
+        time.sleep(4)
+        self.assertFalse((self.state / "child-survived").exists())
 
     def test_child_uses_empty_config_and_drops_inherited_credentials(self):
         inherited_config = self.state / "inherited config"
