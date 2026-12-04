@@ -30,6 +30,15 @@ Release publication is pending owner approval.
 
 ## Authorization evidence
 
+The deployment authorization test for PR #3 recorded HTTP 405 for the
+developer's merge attempt while checks were incomplete and HTTP 422 for each
+of three attempts against `main`: direct update, force-enabled update, and
+deletion. The branch stayed at `783c9fe` during the attempts. GitHub's
+default-branch restriction blocked deletion. The merge response leaves the
+owner-only rule's effect in isolation unverified. Deployment PR #4 failed
+the required baseline check and closed unmerged.
+[Deployment evidence](DEPLOYMENT-GUIDE.md#v100-live-deployment-acceptance)
+
 A separate sandbox test reported HTTP 405 on the development identity's
 merge attempt and HTTP 409 on its direct update to `main`. The evidence
 covers those requests in that sandbox. The rejecting rule and enforcement

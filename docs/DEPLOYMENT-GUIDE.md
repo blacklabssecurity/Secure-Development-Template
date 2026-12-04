@@ -169,10 +169,22 @@ for that repository and run.
 [Deployment rules](https://github.com/blacklabssecurity/Secure-Development-Deployment-Test/rules)
 
 The development account `blacklabssecurity-dev` published a branch and
-opened deployment PR #3. The required baseline check passed and GitHub
-records `blacklabssecurity` as the merging account. This records a
-successful owner merge. Developer denial checks are separate from the
-branch-publication and PR-creation test in PR #3.
+opened deployment PR #3. Before the owner merge, the authorization test
+recorded these responses for the development account.
+
+| Attempt | Observed response |
+| --- | --- |
+| Merge deployment PR #3 | HTTP 405 while checks were incomplete |
+| Update `main` directly | HTTP 422 |
+| Update `main` with force enabled | HTTP 422 |
+| Delete `main` | HTTP 422 from GitHub's default-branch restriction |
+
+During the denial tests, `main` stayed at `783c9fe`. With checks incomplete
+at the time of the merge attempt, the 405 leaves the effect of the
+owner-only rule in isolation unverified. The update responses apply to the
+requests tested. The deletion response establishes the default-branch
+restriction for that attempt. GitHub later recorded the required baseline
+check passing and `blacklabssecurity` merging PR #3.
 [Deployment PR #3](https://github.com/blacklabssecurity/Secure-Development-Deployment-Test/pull/3)
 
 Deployment PR #4 deliberately omitted a required file. Its baseline check
