@@ -45,7 +45,21 @@ covers those requests in that sandbox. The rejecting rule and enforcement
 for other operations, identities, or repositories require their own
 verification. [Sandbox authorization evidence](SECURITY-VALIDATION.md)
 
-## Deferred
+## Deferred in v1.0.0
 
 The Windows CI Python upgrade is deferred beyond v1.0.0. The validated
 Windows Git Bash configuration uses native Python 3.10.7.
+
+## Post-v1.0.0 CI updates
+
+- The Windows Git Bash job now installs native Python 3.14.10 and verifies
+  both the exact interpreter version and the `win32` platform before running
+  the offline hardening mocks. [Runtime upgrade PR](https://github.com/blacklabssecurity/Secure-Development-Template/pull/21)
+- **Validate Secure Development Baseline** remains required on every pull
+  request targeting `main` and every push to `main`. The Linux and Windows
+  Git Bash mock jobs run when changes affect scripts, tests, manifests,
+  rulesets, workflows, dependencies, or other paths outside the prose allowlist.
+  A verified comparison confined to Markdown under `docs/`, `README.md`, or
+  `CONTRIBUTING.md` skips both mock jobs. Both jobs run if the comparison
+  cannot be verified, on force pushes, on manual dispatch, and on the weekly
+  schedule (Mondays at 06:37 UTC). [Selective mock PR](https://github.com/blacklabssecurity/Secure-Development-Template/pull/22)
