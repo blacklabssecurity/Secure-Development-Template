@@ -157,6 +157,49 @@ results, and any unresolved or unsupported settings. A successful script run
 covers the managed checks it completed. Complete the manual checks before
 signing off on enforcement.
 
+### v1.0.0 live deployment acceptance
+
+The owner deployed the baseline to the disposable GitHub repository
+`blacklabssecurity/Secure-Development-Deployment-Test`. GitHub lists
+`Protect-Main-Branch` and `Owner-Only-Merge` as active. The deployment
+handoff reports that repeat apply made no further changes and that the
+post-merge verifier exited `0` after the owner confirmed manual review.
+That exit covers the verifier's API checks and the owner's manual attestation
+for that repository and run.
+[Deployment rules](https://github.com/blacklabssecurity/Secure-Development-Deployment-Test/rules)
+
+The development account `blacklabssecurity-dev` published a branch and
+opened deployment PR #3. Before the owner merge, the authorization test
+recorded these responses for the development account.
+
+| Attempt | Observed response |
+| --- | --- |
+| Merge deployment PR #3 | HTTP 405 while checks were incomplete |
+| Update `main` directly | HTTP 422 |
+| Update `main` with force enabled | HTTP 422 |
+| Delete `main` | HTTP 422 from GitHub's default-branch restriction |
+
+During the denial tests, `main` stayed at `783c9fe`. With checks incomplete
+at the time of the merge attempt, the 405 leaves the effect of the
+owner-only rule in isolation unverified. The update responses apply to the
+requests tested. The deletion response establishes the default-branch
+restriction for that attempt. GitHub later recorded the required baseline
+check passing and `blacklabssecurity` merging PR #3.
+[Deployment PR #3](https://github.com/blacklabssecurity/Secure-Development-Deployment-Test/pull/3)
+
+Deployment PR #4 deliberately omitted a required file. Its baseline check
+failed, and the PR was closed without merging. This confirms check failure
+on the tested change. Effective merge blocking still requires the manual
+enforcement checks above.
+[Deployment PR #4](https://github.com/blacklabssecurity/Secure-Development-Deployment-Test/pull/4)
+
+The separate sandbox test reported HTTP 405 for a developer merge attempt and
+HTTP 409 for a direct update to `main`. Those outcomes cover the specific
+requests, identity, and configuration tested. The exact rejecting rule,
+other identities and paths, and future configuration require separate
+verification. Test the applicable manual controls above for each destination.
+[Sandbox authorization evidence](SECURITY-VALIDATION.md)
+
 ## Mock tests and baseline validation
 
 The mock suite uses a fixture instead of the installed GitHub CLI. It exercises
@@ -176,7 +219,7 @@ Windows Git Bash jobs on pull requests targeting `main` and pushes to
 `main`. The Windows job checks that it is running under Git Bash with native
 Windows Python 3.10.7. Check both job results on the pull request to verify both
 platforms. The required **Validate Secure Development Baseline** check runs
-independently.
+independently. The Windows Python upgrade is deferred beyond v1.0.0.
 
 Each mock command has a 30-second limit on Linux and a 180-second limit on
 Windows. Set `HARDENING_MOCK_TIMEOUT_SECONDS` to a whole number from 1 to 600
