@@ -223,12 +223,10 @@ target. Pushes compare the before and after commits. An unverifiable
 comparison or a force push runs both jobs. Both jobs also run on manual
 dispatch and on the weekly schedule (Mondays at 06:37 UTC).
 
-The workflow runs the mock suite in separate Linux and Windows Git Bash
-jobs when selected on a pull request or push to
-`main`. The Windows job checks that it is running under Git Bash with native
-Windows Python 3.10.7. Check both job results on the pull request to verify both
-platforms. The required **Validate Secure Development Baseline** check runs
-independently. The Windows Python upgrade is deferred beyond v1.0.0.
+The selected matrix runs separate Linux and Windows Git Bash jobs. The Windows
+job verifies Git Bash, the native `win32` platform, and exactly Python 3.14.10
+before running any mocks. When the matrix runs, check both job results
+alongside the required **Validate Secure Development Baseline** check.
 
 Each mock command has a 30-second limit on Linux and a 180-second limit on
 Windows. Set `HARDENING_MOCK_TIMEOUT_SECONDS` to a whole number from 1 to 600
