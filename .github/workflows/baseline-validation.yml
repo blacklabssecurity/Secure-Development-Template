@@ -103,11 +103,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up native Windows Python 3.10.7
+      - name: Set up native Windows Python 3.14.10
         if: runner.os == 'Windows'
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          python-version: '3.10.7'
+          python-version: '3.14.10'
 
       - name: Run offline hardening mock tests
         env:
@@ -120,7 +120,7 @@ jobs:
             printf 'Windows shell: %s\n' "$shell_name"
             [[ "$shell_name" == MINGW*_NT-* || "$shell_name" == MSYS_NT-* ]]
             export PATH="/usr/bin:$PATH"
-            python -c 'import sys; assert sys.platform == "win32" and sys.version_info[:3] == (3, 10, 7); print(sys.version); print(sys.executable)'
+            python -c 'import sys; assert sys.platform == "win32" and sys.version_info[:3] == (3, 14, 10); print(sys.version); print(sys.executable)'
             python -m unittest discover -s tests -v -f
           else
             python3 -m unittest discover -s tests -v
