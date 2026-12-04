@@ -19,6 +19,9 @@ on:
     branches:
       - main
 
+  schedule:
+    - cron: '37 6 * * 1'
+
   workflow_dispatch:
 
 # Grant only the permissions necessary to inspect repository contents.
@@ -40,6 +43,8 @@ jobs:
     runs-on: ubuntu-24.04
 
     timeout-minutes: 10
+    outputs:
+      run-mocks: ${{ steps.mock-scope.outputs.run-mocks }}
 
     defaults:
       run:
@@ -74,11 +79,31 @@ jobs:
             bash scripts/validate-baseline.sh
           fi
 
-      - name: Validate manually selected revision
-        if: github.event_name == 'workflow_dispatch'
+      - name: Validate scheduled or manually selected revision
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: bash scripts/validate-baseline.sh
 
+      - name: Test mock trigger decisions
+        run: bash tests/test-hardening-mock-triggers.sh
+
+      - name: Determine hardening mock scope
+        id: mock-scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_FORCED: ${{ github.event.forced }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            run_mocks=$(bash scripts/should-run-hardening-mocks.sh pull_request "$PR_BASE_SHA" "$PR_HEAD_SHA")
+          else
+            run_mocks=$(bash scripts/should-run-hardening-mocks.sh "$GITHUB_EVENT_NAME" "$PUSH_BEFORE_SHA" "$GITHUB_SHA" "$PUSH_FORCED")
+          fi
+          printf 'run-mocks=%s\n' "$run_mocks" >> "$GITHUB_OUTPUT"
+
   hardening-mocks:
+    needs: baseline-validation
+    if: ${{ !cancelled() && (needs.baseline-validation.result != 'success' || needs.baseline-validation.outputs.run-mocks != 'false') }}
     name: Hardening mock tests (${{ matrix.platform }})
     strategy:
       fail-fast: false

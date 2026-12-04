@@ -214,8 +214,17 @@ that a missing interpreter produces no request and that the harness rejects a
 fallback `gh`. When an installed `gh` is available, the suite checks its
 resolution without executing it.
 
-The Baseline Validation workflow runs the mock suite in separate Linux and
-Windows Git Bash jobs on pull requests targeting `main` and pushes to
+The required baseline runs on every pull request targeting `main` and every
+push to `main`. The mock jobs run for script, test, manifest, ruleset, workflow,
+dependency, and other changes outside the prose allowlist. Only verified
+changes confined to Markdown under `docs/`, `README.md`, or `CONTRIBUTING.md`
+can skip the matrix. Pull requests compare the head to its merge base with the
+target. Pushes compare the before and after commits. An unverifiable
+comparison or a force push runs both jobs. Both jobs also run on manual
+dispatch and on the weekly schedule (Mondays at 06:37 UTC).
+
+The workflow runs the mock suite in separate Linux and Windows Git Bash
+jobs when selected on a pull request or push to
 `main`. The Windows job checks that it is running under Git Bash with native
 Windows Python 3.10.7. Check both job results on the pull request to verify both
 platforms. The required **Validate Secure Development Baseline** check runs
@@ -226,6 +235,7 @@ Windows. Set `HARDENING_MOCK_TIMEOUT_SECONDS` to a whole number from 1 to 600
 to override the per-command limit on a slower machine. The harness stops the
 command and its descendants on timeout. Set `HARDENING_MOCK_PROFILE=1` to
 print elapsed time and fixture request counts for each deployment invocation.
+The workflow enables profiling on both platforms.
 
 ```bash
 python3 -m unittest discover -s tests -v
